@@ -121,7 +121,7 @@ function App() {
 
   const [settings, setSettings] = useState<AppSettingsData>(DEFAULT_SETTINGS);
   const [settingsRevision, setSettingsRevision] = useState(0);
-  const [appVersion, setAppVersion] = useState('2.2.1');
+  const [appVersion, setAppVersion] = useState('2.2.2');
   const [updaterStatus, setUpdaterStatus] = useState<UpdaterStatus>({ state: 'idle' });
 
   const [contacts, setContacts] = useState<ContactItem[]>(loadInitialContacts);

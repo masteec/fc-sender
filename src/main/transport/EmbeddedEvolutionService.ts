@@ -172,12 +172,15 @@ export class EmbeddedEvolutionService implements ITransportService {
 
       const logger = pino({ level: 'silent' });
 
+      // WhatsApp rechaza con 428 Connection Terminated cuando webSubPlatform es WIN32/DARWIN
+      // (lo que Baileys activa al combinar browser Desktop + syncFullHistory:true).
+      // Browsers.windows('Chrome') mantiene webSubPlatform=WEB_BROWSER tanto para sesiones legacy como para syncFullHistory:true.
       const sock = makeWASocket({
         ...(version ? { version } : {}),
         auth: state,
         logger,
         printQRInTerminal: false,
-        browser: Browsers.windows('Desktop'),
+        browser: Browsers.windows('Chrome'),
         syncFullHistory: enableFullHistory,
         ...(enableFullHistory ? { shouldSyncHistoryMessage: () => true } : {}),
         markOnlineOnConnect: false,
