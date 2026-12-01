@@ -147,7 +147,7 @@ export class EmbeddedEvolutionService implements ITransportService {
       if (this.stopped || this.isLoggingOut || myGen !== this.generation) return;
 
       const makeWASocket = baileys.default || baileys.makeWASocket;
-      const { useMultiFileAuthState, fetchLatestBaileysVersion, DisconnectReason, Browsers } = baileys;
+      const { useMultiFileAuthState, fetchLatestBaileysVersion, DisconnectReason } = baileys;
 
       const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
       if (this.stopped || this.isLoggingOut || myGen !== this.generation) return;
@@ -172,15 +172,14 @@ export class EmbeddedEvolutionService implements ITransportService {
 
       const logger = pino({ level: 'silent' });
 
-      // WhatsApp rechaza con 428 Connection Terminated cuando webSubPlatform es WIN32/DARWIN
-      // (lo que Baileys activa al combinar browser Desktop + syncFullHistory:true).
-      // Browsers.windows('Chrome') mantiene webSubPlatform=WEB_BROWSER tanto para sesiones legacy como para syncFullHistory:true.
+      // ['FCSender Evolution', 'Desktop', '2.2.3'] muestra la app identificada como FCSender Evolution
+      // en Dispositivos Vinculados y mantiene webSubPlatform=WEB_BROWSER (evitando el cierre 428 de WIN32/DARWIN).
       const sock = makeWASocket({
         ...(version ? { version } : {}),
         auth: state,
         logger,
         printQRInTerminal: false,
-        browser: Browsers.windows('Chrome'),
+        browser: ['FCSender Evolution', 'Desktop', '2.2.3'],
         syncFullHistory: enableFullHistory,
         ...(enableFullHistory ? { shouldSyncHistoryMessage: () => true } : {}),
         markOnlineOnConnect: false,
