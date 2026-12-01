@@ -14,20 +14,28 @@ export interface EvolutionConnectionPayload {
   name?: string;
   error?: string;
   message?: string;
+  disconnectCode?: number;
+  reconnectAttempt?: number;
+  needsManualReset?: boolean;
 }
 
 type BaileysModule = typeof import('@whiskeysockets/baileys');
 type WASocketType = ReturnType<BaileysModule['default']>;
+
+const FULL_HISTORY_MARKER = '.full_history_paired';
+const MAX_CONSECUTIVE_FAILURES = 4;
 
 export class EmbeddedEvolutionService implements ITransportService {
   private authDir: string;
   private sock: WASocketType | null = null;
   private ready = false;
   private stopped = false;
-  private starting = false;
   private isLoggingOut = false;
-  private hadCredsBeforeStart = false;
   private pendingFreshPairing = false;
+  private generation = 0;
+  private consecutiveFailures = 0;
+  private cachedBaileysVersion: [number, number, number] | undefined;
+  private logoutInFlight: Promise<void> | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private onStatus: (payload: EvolutionConnectionPayload) => void;
   private onIncomingText?: (senderIds: string[], text: string) => void;
@@ -88,8 +96,8 @@ export class EmbeddedEvolutionService implements ITransportService {
   }
 
   public async start(): Promise<void> {
-    if (this.starting || this.stopped) return;
-    this.starting = true;
+    if (this.stopped || this.isLoggingOut) return;
+    const myGen = ++this.generation;
     this.ready = false;
 
     if (this.reconnectTimer) {
@@ -97,34 +105,72 @@ export class EmbeddedEvolutionService implements ITransportService {
       this.reconnectTimer = null;
     }
 
+    if (this.sock) {
+      try {
+        this.sock.end(undefined);
+      } catch {
+        // ignore close error
+      }
+      this.sock = null;
+    }
+
     try {
       this.onStatus({ status: 'CONNECTING', message: 'Iniciando motor Evolution...' });
       await fs.mkdir(this.authDir, { recursive: true });
+      if (this.stopped || this.isLoggingOut || myGen !== this.generation) return;
 
+      let hasCreds = false;
       try {
         await fs.access(path.join(this.authDir, 'creds.json'));
-        this.hadCredsBeforeStart = true;
+        hasCreds = true;
       } catch {
-        this.hadCredsBeforeStart = false;
+        hasCreds = false;
+      }
+
+      let hasFullHistoryMarker = false;
+      try {
+        await fs.access(path.join(this.authDir, FULL_HISTORY_MARKER));
+        hasFullHistoryMarker = true;
+      } catch {
+        hasFullHistoryMarker = false;
+      }
+
+      if (!hasCreds) {
         this.pendingFreshPairing = true;
       }
 
+      // Sesiones previas (v2.1.2) vinculadas con syncFullHistory:false usaron webSubPlatform=WEB_BROWSER.
+      // Cambiar a syncFullHistory:true sobre un creds.json legacy cambia webSubPlatform a WIN32 y WhatsApp rechaza el login.
+      const enableFullHistory = !hasCreds || hasFullHistoryMarker || this.pendingFreshPairing;
+
       const baileys = await import('@whiskeysockets/baileys');
+      if (this.stopped || this.isLoggingOut || myGen !== this.generation) return;
+
       const makeWASocket = baileys.default || baileys.makeWASocket;
       const { useMultiFileAuthState, fetchLatestBaileysVersion, DisconnectReason, Browsers } = baileys;
 
       const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
-      let version: [number, number, number] | undefined;
-      try {
-        const latest = await fetchLatestBaileysVersion();
-        version = latest.version;
-      } catch {
-        version = undefined;
+      if (this.stopped || this.isLoggingOut || myGen !== this.generation) return;
+
+      let version = this.cachedBaileysVersion;
+      if (!version) {
+        try {
+          const latest = await Promise.race([
+            fetchLatestBaileysVersion(),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000))
+          ]);
+          if (latest?.version) {
+            version = latest.version;
+            this.cachedBaileysVersion = version;
+          }
+        } catch {
+          version = undefined;
+        }
       }
 
-      const logger = pino({ level: 'silent' });
+      if (this.stopped || this.isLoggingOut || myGen !== this.generation) return;
 
-      if (this.stopped || this.isLoggingOut) return;
+      const logger = pino({ level: 'silent' });
 
       const sock = makeWASocket({
         ...(version ? { version } : {}),
@@ -132,52 +178,55 @@ export class EmbeddedEvolutionService implements ITransportService {
         logger,
         printQRInTerminal: false,
         browser: Browsers.windows('Desktop'),
-        syncFullHistory: true,
-        shouldSyncHistoryMessage: () => true,
+        syncFullHistory: enableFullHistory,
+        ...(enableFullHistory ? { shouldSyncHistoryMessage: () => true } : {}),
         markOnlineOnConnect: false,
         generateHighQualityLinkPreview: false
       });
 
       this.sock = sock;
 
-      sock.ev.on('creds.update', saveCreds);
+      sock.ev.on('creds.update', async () => {
+        if (this.sock !== sock || this.isLoggingOut || myGen !== this.generation) return;
+        await saveCreds();
+      });
 
       sock.ev.on('messaging-history.set', (payload) => {
-        if (this.sock !== sock) return;
+        if (this.sock !== sock || myGen !== this.generation) return;
         this.leadIndexStore?.ingestHistorySet(payload as unknown as HistorySetInput);
       });
 
       sock.ev.on('messaging-history.status', (statusPayload) => {
-        if (this.sock !== sock) return;
+        if (this.sock !== sock || myGen !== this.generation) return;
         this.leadIndexStore?.ingestHistoryStatus(statusPayload as unknown as HistoryStatusInput);
       });
 
       sock.ev.on('contacts.upsert', (contacts) => {
-        if (this.sock !== sock) return;
+        if (this.sock !== sock || myGen !== this.generation) return;
         this.leadIndexStore?.ingestContactsUpsert(contacts);
       });
 
       sock.ev.on('contacts.update', (contacts) => {
-        if (this.sock !== sock) return;
+        if (this.sock !== sock || myGen !== this.generation) return;
         this.leadIndexStore?.ingestContactsUpdate(contacts);
       });
 
       sock.ev.on('lid-mapping.update', (mapping) => {
-        if (this.sock !== sock) return;
+        if (this.sock !== sock || myGen !== this.generation) return;
         this.leadIndexStore?.ingestLidMappings([mapping]);
       });
 
       sock.ev.on('connection.update', async (update) => {
-        if (this.sock !== sock) return;
+        if (this.sock !== sock || myGen !== this.generation) return;
         const { connection, lastDisconnect, qr } = update;
 
         if (qr) {
           this.ready = false;
-          this.hadCredsBeforeStart = false;
+          this.consecutiveFailures = 0;
           this.pendingFreshPairing = true;
           try {
             const qrDataUrl = await qrcode.toDataURL(qr, { width: 280, margin: 1 });
-            if (this.sock !== sock) return;
+            if (this.sock !== sock || myGen !== this.generation) return;
             this.onStatus({
               status: 'DISCONNECTED',
               qr: qrDataUrl,
@@ -195,11 +244,18 @@ export class EmbeddedEvolutionService implements ITransportService {
 
         if (connection === 'open') {
           this.ready = true;
+          this.consecutiveFailures = 0;
           const phone = this.getConnectedPhone();
           const name = sock.user?.name || '';
           const ownLid = (sock.user as { lid?: string } | undefined)?.lid || null;
-          const isLegacySession = this.hadCredsBeforeStart && !this.pendingFreshPairing;
+          const isLegacySession = !enableFullHistory;
+
+          if (enableFullHistory && !hasFullHistoryMarker) {
+            await fs.writeFile(path.join(this.authDir, FULL_HISTORY_MARKER), new Date().toISOString(), 'utf-8').catch(() => {});
+            hasFullHistoryMarker = true;
+          }
           this.pendingFreshPairing = false;
+
           if (phone && this.leadIndexStore) {
             void this.leadIndexStore.attachAccount(phone, isLegacySession, ownLid);
           }
@@ -213,40 +269,100 @@ export class EmbeddedEvolutionService implements ITransportService {
 
         if (connection === 'close') {
           this.ready = false;
-          if (this.isLoggingOut) return;
+          if (this.isLoggingOut || myGen !== this.generation) return;
 
-          const errObj = lastDisconnect?.error as { output?: { statusCode?: number } } | undefined;
+          const errObj = lastDisconnect?.error as { output?: { statusCode?: number }; message?: string } | undefined;
           const statusCode = errObj?.output?.statusCode;
-          const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+          const errMsg = errObj?.message;
           const isRestartRequired = statusCode === DisconnectReason.restartRequired;
+          const isConnectionReplaced = statusCode === DisconnectReason.connectionReplaced;
+          const isFatalSession =
+            statusCode === DisconnectReason.loggedOut ||
+            statusCode === DisconnectReason.badSession ||
+            statusCode === DisconnectReason.multideviceMismatch ||
+            statusCode === 403 ||
+            statusCode === 405;
+
+          console.warn('[Evolution] connection.close', {
+            statusCode,
+            message: errMsg,
+            consecutiveFailures: this.consecutiveFailures
+          });
 
           if (this.stopped) {
             this.onStatus({ status: 'DISCONNECTED', message: 'Motor detenido' });
             return;
           }
 
-          if (isLoggedOut) {
+          if (isConnectionReplaced) {
+            this.sock = null;
+            this.onStatus({
+              status: 'DISCONNECTED',
+              disconnectCode: statusCode,
+              needsManualReset: true,
+              error: 'La sesión fue reemplazada por otra conexión activa.',
+              message: 'Tu sesión de WhatsApp fue reemplazada en otro dispositivo o ventana. Genera un nuevo QR para reconectar.'
+            });
+            return;
+          }
+
+          if (isFatalSession) {
+            this.consecutiveFailures = 0;
             this.pendingFreshPairing = true;
-            this.onStatus({ status: 'CONNECTING', message: 'Sesión cerrada. Generando nuevo QR...' });
+            this.onStatus({
+              status: 'CONNECTING',
+              disconnectCode: statusCode,
+              message: `Sesión inválida${statusCode ? ` (código ${statusCode})` : ''}. Generando nuevo QR...`
+            });
             await this.leadIndexStore?.detachAccount();
             await fs.rm(this.authDir, { recursive: true, force: true }).catch(() => {});
-            if (this.stopped || this.isLoggingOut || this.sock !== sock) return;
+            if (this.stopped || this.isLoggingOut || myGen !== this.generation) return;
             this.sock = null;
             this.reconnectTimer = setTimeout(() => {
               void this.start();
-            }, 1000);
-          } else {
-            this.onStatus({ status: 'CONNECTING', message: 'Reconectando sesión de WhatsApp...' });
-            this.sock = null;
-            this.reconnectTimer = setTimeout(() => {
-              void this.start();
-            }, isRestartRequired ? 500 : 3000);
+            }, 800);
+            return;
           }
+
+          if (!isRestartRequired) {
+            this.consecutiveFailures++;
+          }
+
+          if (this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+            this.sock = null;
+            this.onStatus({
+              status: 'DISCONNECTED',
+              disconnectCode: statusCode,
+              reconnectAttempt: this.consecutiveFailures,
+              needsManualReset: true,
+              error: errMsg || (statusCode ? `Código de desconexión ${statusCode}` : 'Sin respuesta de WhatsApp'),
+              message: `No se pudo reconectar tras ${this.consecutiveFailures} intentos${
+                statusCode ? ` (código ${statusCode})` : ''
+              }. Usa "Generar nuevo QR" para reiniciar la sesión.`
+            });
+            return;
+          }
+
+          this.onStatus({
+            status: 'CONNECTING',
+            disconnectCode: statusCode,
+            reconnectAttempt: this.consecutiveFailures,
+            error: errMsg,
+            message: isRestartRequired
+              ? 'Completando vinculación con WhatsApp...'
+              : `Reconectando sesión de WhatsApp (intento ${this.consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES})${
+                  statusCode ? ` · código ${statusCode}` : ''
+                }...`
+          });
+          this.sock = null;
+          this.reconnectTimer = setTimeout(() => {
+            void this.start();
+          }, isRestartRequired ? 500 : 3000);
         }
       });
 
       sock.ev.on('messages.upsert', ({ messages, type }) => {
-        if (this.sock !== sock) return;
+        if (this.sock !== sock || myGen !== this.generation) return;
         this.leadIndexStore?.ingestMessagesUpsert(messages);
 
         if (type !== 'notify' || !this.onIncomingText) return;
@@ -281,44 +397,78 @@ export class EmbeddedEvolutionService implements ITransportService {
         }
       });
     } catch (err: unknown) {
+      if (myGen !== this.generation) return;
       const msg = err instanceof Error ? err.message : 'Error al iniciar Evolution';
-      this.onStatus({ status: 'DISCONNECTED', error: msg, message: `Error: ${msg}` });
+      this.onStatus({
+        status: 'DISCONNECTED',
+        error: msg,
+        needsManualReset: this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES,
+        message: `Error: ${msg}`
+      });
       if (!this.stopped && !this.isLoggingOut) {
         this.reconnectTimer = setTimeout(() => {
           void this.start();
         }, 5000);
       }
-    } finally {
-      this.starting = false;
     }
   }
 
   public async logout(): Promise<void> {
-    this.isLoggingOut = true;
-    this.pendingFreshPairing = true;
-    this.ready = false;
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    try {
-      await this.leadIndexStore?.detachAccount();
-      if (this.sock) {
-        await this.sock.logout().catch(() => {});
-        this.sock.end(undefined);
+    if (this.logoutInFlight) return this.logoutInFlight;
+
+    const run = (async () => {
+      this.generation++;
+      this.isLoggingOut = true;
+      this.pendingFreshPairing = true;
+      this.consecutiveFailures = 0;
+      const wasReady = this.ready;
+      this.ready = false;
+
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
       }
-    } finally {
+
+      this.onStatus({
+        status: 'CONNECTING',
+        message: 'Reiniciando sesión y generando nuevo QR...'
+      });
+
+      const prevSock = this.sock;
       this.sock = null;
-      await fs.rm(this.authDir, { recursive: true, force: true }).catch(() => {});
-      this.isLoggingOut = false;
-      if (!this.stopped) {
-        await this.start();
+
+      try {
+        await this.leadIndexStore?.detachAccount();
+        if (prevSock) {
+          if (wasReady) {
+            await Promise.race([
+              prevSock.logout().catch(() => {}),
+              new Promise<void>((resolve) => setTimeout(resolve, 2500))
+            ]);
+          }
+          try {
+            prevSock.end(undefined);
+          } catch {
+            // ignore close error
+          }
+        }
+      } finally {
+        await fs.rm(this.authDir, { recursive: true, force: true }).catch(() => {});
+        this.isLoggingOut = false;
+        this.logoutInFlight = null;
+        if (!this.stopped) {
+          void this.start();
+        }
       }
-    }
+    })();
+
+    this.logoutInFlight = run;
+    return run;
   }
 
   public async stop(): Promise<void> {
     this.stopped = true;
+    this.generation++;
     this.ready = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);

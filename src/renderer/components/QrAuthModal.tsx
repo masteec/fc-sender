@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Loader2, QrCode, Smartphone, X } from 'lucide-react';
+import { AlertTriangle, Loader2, QrCode, RefreshCw, Smartphone, X } from 'lucide-react';
 import fcLogo from '../assets/fc-logo.png';
 import type { WhatsAppStatus } from '../types';
 
@@ -8,10 +8,21 @@ interface QrAuthModalProps {
   open: boolean;
   waStatus: WhatsAppStatus;
   onClose: () => void;
+  onResetSession: () => void;
+  isResetting?: boolean;
+  isSending?: boolean;
   isDark: boolean;
 }
 
-export function QrAuthModal({ open, waStatus, onClose, isDark }: QrAuthModalProps) {
+export function QrAuthModal({
+  open,
+  waStatus,
+  onClose,
+  onResetSession,
+  isResetting = false,
+  isSending = false,
+  isDark
+}: QrAuthModalProps) {
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -83,14 +94,56 @@ export function QrAuthModal({ open, waStatus, onClose, isDark }: QrAuthModalProp
                 </div>
               </div>
             ) : (
-              <div className="py-10 flex flex-col items-center text-center space-y-3">
-                <div className={`w-14 h-14 rounded-full flex items-center justify-center ${isDark ? 'bg-fc-500/15 text-fc-400' : 'bg-fc-50 text-fc-600'}`}>
-                  <Loader2 className="w-7 h-7 animate-spin" />
-                </div>
-                <p className="text-sm font-bold">Preparando sesión segura...</p>
+              <div className="py-8 flex flex-col items-center text-center space-y-3.5">
+                {waStatus.needsManualReset ? (
+                  <div className={`w-14 h-14 rounded-full flex items-center justify-center ${isDark ? 'bg-amber-500/15 text-amber-400' : 'bg-amber-50 text-amber-600'}`}>
+                    <AlertTriangle className="w-7 h-7" />
+                  </div>
+                ) : (
+                  <div className={`w-14 h-14 rounded-full flex items-center justify-center ${isDark ? 'bg-fc-500/15 text-fc-400' : 'bg-fc-50 text-fc-600'}`}>
+                    <Loader2 className="w-7 h-7 animate-spin" />
+                  </div>
+                )}
+                <p className="text-sm font-bold">
+                  {waStatus.needsManualReset ? 'No se pudo restaurar la sesión' : 'Preparando sesión segura...'}
+                </p>
                 <p className={`text-xs max-w-xs ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
                   {waStatus.message || 'Conectando con el motor Evolution empaquetado...'}
                 </p>
+
+                {(waStatus.error || waStatus.disconnectCode) && (
+                  <p
+                    className={`text-[11px] font-mono px-3 py-1.5 rounded-lg border max-w-xs break-words ${
+                      isDark
+                        ? 'bg-[#0F1318] border-[#252B33] text-slate-400'
+                        : 'bg-slate-50 border-slate-200 text-slate-600'
+                    }`}
+                  >
+                    {waStatus.disconnectCode ? `Código ${waStatus.disconnectCode}` : ''}
+                    {waStatus.disconnectCode && waStatus.error ? ' · ' : ''}
+                    {waStatus.error || ''}
+                  </p>
+                )}
+
+                <button
+                  type="button"
+                  disabled={isResetting || isSending}
+                  onClick={onResetSession}
+                  className={`mt-2 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-colors disabled:opacity-40 ${
+                    waStatus.needsManualReset || (waStatus.reconnectAttempt ?? 0) >= 2
+                      ? 'bg-fc-600 hover:bg-fc-700 text-white'
+                      : isDark
+                      ? 'border border-[#30363D] bg-[#1D232C] text-slate-200 hover:border-fc-500'
+                      : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  {isResetting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  )}
+                  {isResetting ? 'Reiniciando sesión...' : 'Generar nuevo QR (Reiniciar sesión)'}
+                </button>
               </div>
             )}
           </motion.div>

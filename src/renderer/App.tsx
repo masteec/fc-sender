@@ -109,6 +109,7 @@ function App() {
     message: 'Iniciando motor Evolution...'
   });
   const [qrModalDismissed, setQrModalDismissed] = useState(false);
+  const [isResettingSession, setIsResettingSession] = useState(false);
   const [isLeadExtractorOpen, setIsLeadExtractorOpen] = useState(false);
   const [leadSyncStatus, setLeadSyncStatus] = useState<LeadSyncStatus>({
     phase: 'disconnected',
@@ -120,7 +121,7 @@ function App() {
 
   const [settings, setSettings] = useState<AppSettingsData>(DEFAULT_SETTINGS);
   const [settingsRevision, setSettingsRevision] = useState(0);
-  const [appVersion, setAppVersion] = useState('2.2.0');
+  const [appVersion, setAppVersion] = useState('2.2.1');
   const [updaterStatus, setUpdaterStatus] = useState<UpdaterStatus>({ state: 'idle' });
 
   const [contacts, setContacts] = useState<ContactItem[]>(loadInitialContacts);
@@ -535,6 +536,24 @@ function App() {
     notify('Revinculación iniciada', 'Escanea el nuevo código QR para sincronizar tu historial.', 'info');
   }, [notify]);
 
+  const handleForceResetSession = useCallback(async () => {
+    if (!window.electronAPI || isResettingSession) return;
+    setIsResettingSession(true);
+    try {
+      const res = await window.electronAPI.logoutWhatsApp();
+      if (!res.ok && res.message) {
+        notify('No disponible', res.message, 'warn');
+      } else {
+        setQrModalDismissed(false);
+        notify('Sesión reiniciada', 'Generando un nuevo código QR...', 'info');
+      }
+    } catch (err: unknown) {
+      notify('Error al reiniciar', err instanceof Error ? err.message : 'No se pudo reiniciar la sesión.', 'error');
+    } finally {
+      setIsResettingSession(false);
+    }
+  }, [isResettingSession, notify]);
+
   const handleChangeContactCountry = useCallback(
     async (oldPhone: string, newDial: string) => {
       const target = contacts.find((c) => c.phone === oldPhone);
@@ -924,6 +943,9 @@ function App() {
         open={!qrModalDismissed && waStatus.status !== 'READY'}
         waStatus={waStatus}
         onClose={() => setQrModalDismissed(true)}
+        onResetSession={() => void handleForceResetSession()}
+        isResetting={isResettingSession}
+        isSending={bulkProgress.isSending}
         isDark={isDark}
       />
 

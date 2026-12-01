@@ -202,6 +202,10 @@ export function Sidebar({
                 ? waStatus.phone
                   ? `+${waStatus.phone}`
                   : 'Sesión activa'
+                : waStatus.needsManualReset
+                ? 'Error de sesión'
+                : waStatus.status === 'CONNECTING'
+                ? 'Conectando...'
                 : 'Sin vincular'}
             </span>
             {isReady ? (

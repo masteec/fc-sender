@@ -36,6 +36,9 @@ export interface WhatsAppStatus {
   name?: string;
   error?: string;
   message?: string;
+  disconnectCode?: number;
+  reconnectAttempt?: number;
+  needsManualReset?: boolean;
 }
 
 export interface SendTask {
