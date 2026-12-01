@@ -2,7 +2,7 @@
   "name": "FCSender",
   "productName": "FCSender",
   "private": true,
-  "version": "2.1.2",
+  "version": "2.2.0",
   "description": "FCSender Evolution",
   "author": "Masteec",
   "main": "dist-electron/main.js",
@@ -10,13 +10,14 @@
     "dev": "vite",
     "build": "node scripts/ensure-deps.mjs && tsc -b && vite build",
     "dist": "npm run build && electron-builder -p always",
+    "dist:local": "npm run build && electron-builder --win -p never",
     "postinstall": "node scripts/ensure-deps.mjs && electron-builder install-app-deps",
     "lint": "eslint .",
     "preview": "vite preview"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.2.4",
-    "@whiskeysockets/baileys": "^7.0.0-rc14",
+    "@whiskeysockets/baileys": "7.0.0-rc14",
     "axios": "^1.15.2",
     "electron-updater": "^6.1.8",
     "framer-motion": "^12.38.0",
@@ -59,10 +60,9 @@
       "output": "release"
     },
     "files": [
-      "dist",
-      "dist-electron",
-      "package.json",
-      "node_modules/**/*"
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json"
     ],
     "asarUnpack": [
       "**/*.node",

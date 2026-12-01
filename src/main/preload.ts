@@ -53,5 +53,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onBulkSenderProgress: (cb: Listener<unknown>) => subscribe('bulk-progress', cb),
   onBulkSenderDelay: (cb: Listener<unknown>) => subscribe('bulk-delay', cb),
   onBulkSenderLog: (cb: Listener<unknown>) => subscribe('bulk-log', cb),
-  onBulkSenderFinish: (cb: Listener<unknown>) => subscribe('bulk-finish', cb)
+  onBulkSenderFinish: (cb: Listener<unknown>) => subscribe('bulk-finish', cb),
+
+  getLeadSyncStatus: () => ipcRenderer.invoke('leads-get-sync-status'),
+  onLeadSyncStatus: (cb: Listener<unknown>) => subscribe('leads-sync-status', cb),
+  extractLeads: (filter: unknown) => ipcRenderer.invoke('leads-extract', filter),
+  exportLeadsExcel: (leads: unknown[]) => ipcRenderer.invoke('leads-export-excel', leads)
 });

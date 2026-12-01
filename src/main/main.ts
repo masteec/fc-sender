@@ -119,13 +119,15 @@ function setupAutoUpdater() {
     }
   });
 
-  ipcMain.handle('updater-install', () => {
+  ipcMain.handle('updater-install', async () => {
     if (waService?.isCampaignActive()) {
       return {
         blocked: true,
         message: 'Hay una campaña activa. Detén o finaliza el envío antes de reiniciar para actualizar.'
       };
     }
+    isQuittingAfterStop = true;
+    await stopServiceWithTimeout(4000);
     autoUpdater.quitAndInstall(false, true);
     return { blocked: false };
   });
@@ -225,15 +227,35 @@ app.whenReady().then(() => {
   }
 });
 
-app.on('window-all-closed', () => {
+let isQuittingAfterStop = false;
+
+async function stopServiceWithTimeout(timeoutMs = 4000): Promise<void> {
+  if (!waService) return;
+  try {
+    await Promise.race([
+      waService.stop().catch(console.error),
+      new Promise<void>((resolve) => setTimeout(resolve, timeoutMs))
+    ]);
+  } catch {
+    // ignore shutdown timeout error
+  }
+}
+
+app.on('before-quit', (event) => {
   autoUpdater.autoInstallOnAppQuit = !(waService?.isCampaignActive());
   if (tray) {
     tray.destroy();
     tray = null;
   }
-  if (waService) {
-    waService.stop().catch(console.error);
-  }
+  if (isQuittingAfterStop || !waService) return;
+  event.preventDefault();
+  isQuittingAfterStop = true;
+  void stopServiceWithTimeout(4000).finally(() => {
+    app.quit();
+  });
+});
+
+app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
     app.quit();
   }

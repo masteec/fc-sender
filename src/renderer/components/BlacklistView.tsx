@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Ban, Plus, Search, Trash2 } from 'lucide-react';
 import type { BlacklistEntry } from '../types';
+import { formatRecipientLabel } from '../../shared/phoneUtils';
 
 interface BlacklistViewProps {
   entries: BlacklistEntry[];
@@ -32,11 +33,17 @@ export function BlacklistView({
     setPhoneInput('');
   };
 
-  const filtered = entries.filter(
-    (item) =>
-      item.phone.includes(search.replace(/\D/g, '')) ||
-      item.reason.toLowerCase().includes(search.toLowerCase())
-  );
+  const filtered = entries.filter((item) => {
+    const q = search.trim().toLowerCase();
+    if (!q) return true;
+    const qDigits = q.replace(/\D/g, '');
+    return (
+      item.phone.toLowerCase().includes(q) ||
+      (qDigits.length > 0 && item.phone.includes(qDigits)) ||
+      formatRecipientLabel(item.phone).toLowerCase().includes(q) ||
+      item.reason.toLowerCase().includes(q)
+    );
+  });
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
@@ -105,7 +112,7 @@ export function BlacklistView({
               {filtered.map((entry) => (
                 <div key={entry.phone} className="py-2.5 flex items-center justify-between gap-3 text-xs">
                   <div className="min-w-0">
-                    <p className="font-mono font-bold tabular-nums">+{entry.phone}</p>
+                    <p className="font-mono font-bold tabular-nums">{formatRecipientLabel(entry.phone)}</p>
                     <p className={`text-[11px] truncate ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
                       {entry.reason} · {new Date(entry.addedAt).toLocaleDateString()}
                     </p>
@@ -114,7 +121,7 @@ export function BlacklistView({
                     type="button"
                     onClick={() => onRemoveEntry(entry.phone)}
                     className="p-1.5 rounded-lg text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 transition-colors"
-                    aria-label={`Quitar +${entry.phone} de exclusión`}
+                    aria-label={`Quitar ${formatRecipientLabel(entry.phone)} de exclusión`}
                     title="Quitar de exclusión"
                   >
                     <Trash2 className="w-4 h-4" />

@@ -196,3 +196,67 @@ export function normalizePhoneDigits(raw: string): string | null {
   const detected = detectAndFormatPhone(raw);
   return detected ? detected.digits : null;
 }
+
+export function stripJidDevice(raw: string): string {
+  const trimmed = (raw || '').trim();
+  const atIndex = trimmed.indexOf('@');
+  if (atIndex === -1) return trimmed;
+  const userPart = trimmed.slice(0, atIndex).split(':')[0] || '';
+  let domainPart = trimmed.slice(atIndex).toLowerCase();
+  if (domainPart === '@hosted.lid') {
+    domainPart = '@lid';
+  }
+  return `${userPart}${domainPart}`;
+}
+
+export function isLidRecipient(raw: string): boolean {
+  const lower = (raw || '').trim().toLowerCase();
+  return lower.endsWith('@lid') || lower.endsWith('@hosted.lid');
+}
+
+export function normalizeJidPhoneDigits(rawJidOrUser: string): string | null {
+  const cleaned = stripJidDevice(rawJidOrUser || '');
+  if (!cleaned || isLidRecipient(cleaned)) return null;
+  const userPart = cleaned.includes('@') ? cleaned.split('@')[0] || '' : cleaned;
+  const digits = userPart.replace(/\D/g, '');
+  if (digits.length < 7 || digits.length > 15) return null;
+  return digits;
+}
+
+export function getCanonicalTargetId(raw: string): string | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return null;
+  if (isLidRecipient(trimmed)) {
+    const cleaned = stripJidDevice(trimmed).toLowerCase();
+    const userPart = cleaned.slice(0, cleaned.indexOf('@'));
+    return userPart.length > 0 ? cleaned : null;
+  }
+  if (trimmed.includes('@')) {
+    return normalizeJidPhoneDigits(trimmed);
+  }
+  return normalizePhoneDigits(trimmed);
+}
+
+export function getLooseTargetId(raw: string): string {
+  const canonical = getCanonicalTargetId(raw);
+  if (canonical) return canonical;
+  const trimmed = (raw || '').trim();
+  if (isLidRecipient(trimmed)) {
+    return stripJidDevice(trimmed).toLowerCase();
+  }
+  const withoutDomain = trimmed.includes('@') ? stripJidDevice(trimmed).split('@')[0] || '' : trimmed;
+  return withoutDomain.replace(/\D/g, '');
+}
+
+export function formatRecipientLabel(raw: string, displayName?: string): string {
+  const trimmed = (raw || '').trim();
+  if (isLidRecipient(trimmed)) {
+    const cleanName = (displayName || '').trim();
+    if (cleanName) return cleanName;
+    const userPart = stripJidDevice(trimmed).split('@')[0] || '';
+    const suffix = userPart.length > 6 ? userPart.slice(-6) : userPart;
+    return suffix ? `ID WhatsApp #${suffix}` : 'ID WhatsApp';
+  }
+  const digits = trimmed.replace(/\D/g, '');
+  return digits ? `+${digits}` : trimmed;
+}

@@ -20,12 +20,15 @@ import {
   ShieldCheck,
   Square,
   Trash2,
+  UserSearch,
   Users,
   X
 } from 'lucide-react';
 import {
   detectAndFormatPhone,
+  formatRecipientLabel,
   getCountryByDial,
+  isLidRecipient,
   type CountryCodeOption
 } from '../../shared/phoneUtils';
 import { CountryPickerPopover } from './CountryPickerPopover';
@@ -72,6 +75,8 @@ interface CampaignViewProps {
   onStopSend: () => void;
   onRequestConfirmClearContacts: () => void;
   onOpenProtectionTab: () => void;
+  isWhatsAppReady: boolean;
+  onOpenLeadExtractor: () => void;
   onNotify: (title: string, message?: string, type?: 'success' | 'error' | 'info' | 'warn') => void;
   isDark: boolean;
 }
@@ -139,6 +144,8 @@ export function CampaignView({
   onStopSend,
   onRequestConfirmClearContacts,
   onOpenProtectionTab,
+  isWhatsAppReady,
+  onOpenLeadExtractor,
   onNotify,
   isDark
 }: CampaignViewProps) {
@@ -474,7 +481,12 @@ export function CampaignView({
   const filteredContacts = useMemo(() => {
     const q = contactSearch.trim().toLowerCase();
     if (!q) return contacts;
-    return contacts.filter((c) => c.phone.toLowerCase().includes(q));
+    return contacts.filter(
+      (c) =>
+        c.phone.toLowerCase().includes(q) ||
+        (c.name || '').toLowerCase().includes(q) ||
+        formatRecipientLabel(c.phone, c.name).toLowerCase().includes(q)
+    );
   }, [contacts, contactSearch]);
 
   const progressPct =
@@ -533,8 +545,28 @@ export function CampaignView({
             </div>
           </div>
 
-          {contacts.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={!isWhatsAppReady}
+              onClick={onOpenLeadExtractor}
+              title={
+                isWhatsAppReady
+                  ? 'Extraer leads directamente desde los chats de WhatsApp'
+                  : 'Conecta tu cuenta de WhatsApp para extraer leads'
+              }
+              className={`text-xs px-3 py-1.5 rounded-lg border font-bold flex items-center gap-1.5 transition-colors disabled:opacity-40 ${
+                isDark
+                  ? 'bg-fc-600/20 border-fc-500/50 text-fc-300 hover:bg-fc-600/30'
+                  : 'bg-fc-600 border-fc-600 text-white hover:bg-fc-700'
+              }`}
+            >
+              <UserSearch className="w-3.5 h-3.5" />
+              Extraer Leads
+            </button>
+
+            {contacts.length > 0 && (
+              <>
               {(validContactsCount > 0 || invalidContactsCount > 0) && (
                 <div className="flex items-center gap-2 text-[11px] font-semibold tabular-nums mr-1">
                   {validContactsCount > 0 && (
@@ -584,8 +616,9 @@ export function CampaignView({
               >
                 <Trash2 className="w-3.5 h-3.5" /> Limpiar
               </button>
-            </div>
-          )}
+              </>
+            )}
+          </div>
         </div>
 
         {/* Two Equal Horizontal Halves: Left Manual Pills + Right CSV/Excel Dropzone */}
@@ -615,6 +648,7 @@ export function CampaignView({
               }`}
             >
               {filteredContacts.slice(0, 150).map((c) => {
+                const isLid = isLidRecipient(c.phone);
                 const isInvalid = c.validation === 'invalid' || c.validation === 'blacklisted';
                 const isDup = highlightedDuplicates.includes(c.phone);
                 const isChecking = c.validation === 'checking';
@@ -635,35 +669,48 @@ export function CampaignView({
                         : 'bg-white border-slate-200 text-slate-800 shadow-2xs'
                     }`}
                   >
-                    <button
-                      type="button"
-                      disabled={isSending}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        const rect = e.currentTarget.getBoundingClientRect();
-                        setOpenCountryPicker((cur) =>
-                          cur?.phone === c.phone ? null : { phone: c.phone, rect }
-                        );
-                      }}
-                      title={
-                        isInvalid
-                          ? 'Número no detectado en WhatsApp. Haz clic para cambiar el código de país.'
-                          : `País: ${country.name} (+${country.dial || '?'})`
-                      }
-                      aria-label={`Cambiar código de país para ${c.phone}`}
-                      className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md transition-colors ${
-                        isInvalid
-                          ? 'bg-rose-600 text-white hover:bg-rose-700'
-                          : isDark
-                          ? 'bg-[#212730] hover:bg-[#2B3340]'
-                          : 'bg-slate-100 hover:bg-slate-200'
-                      }`}
-                    >
-                      <span className="text-xs leading-none">{country.flag}</span>
-                      <ChevronDown className="w-2.5 h-2.5 opacity-80" />
-                    </button>
+                    {isLid ? (
+                      <span
+                        title={`ID privado de WhatsApp (${c.phone})`}
+                        className={`inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-bold ${
+                          isDark ? 'bg-sky-950/70 text-sky-300' : 'bg-sky-100 text-sky-700'
+                        }`}
+                      >
+                        WA
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isSending}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          setOpenCountryPicker((cur) =>
+                            cur?.phone === c.phone ? null : { phone: c.phone, rect }
+                          );
+                        }}
+                        title={
+                          isInvalid
+                            ? 'Número no detectado en WhatsApp. Haz clic para cambiar el código de país.'
+                            : `País: ${country.name} (+${country.dial || '?'})`
+                        }
+                        aria-label={`Cambiar código de país para ${c.phone}`}
+                        className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md transition-colors ${
+                          isInvalid
+                            ? 'bg-rose-600 text-white hover:bg-rose-700'
+                            : isDark
+                            ? 'bg-[#212730] hover:bg-[#2B3340]'
+                            : 'bg-slate-100 hover:bg-slate-200'
+                        }`}
+                      >
+                        <span className="text-xs leading-none">{country.flag}</span>
+                        <ChevronDown className="w-2.5 h-2.5 opacity-80" />
+                      </button>
+                    )}
 
-                    <span className="font-mono tabular-nums">{c.phone}</span>
+                    <span className="font-mono tabular-nums">
+                      {isLid ? formatRecipientLabel(c.phone, c.name) : c.phone}
+                    </span>
 
                     {c.validation === 'valid' && (
                       <CheckCircle2 className="w-3 h-3 text-fc-500 shrink-0" aria-label="Activo en WhatsApp" />

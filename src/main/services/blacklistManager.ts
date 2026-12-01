@@ -1,6 +1,6 @@
 import fs from 'fs/promises';
 import path from 'path';
-import { normalizePhoneDigits } from '../../shared/phoneUtils';
+import { getCanonicalTargetId, getLooseTargetId } from '../../shared/phoneUtils';
 
 export interface BlacklistEntry {
   phone: string;
@@ -30,7 +30,7 @@ export class BlacklistManager {
       this.blacklistedNumbers.clear();
       this.entries.clear();
       for (const item of list) {
-        const cleanPhone = (item.phone || '').replace(/\D/g, '');
+        const cleanPhone = getLooseTargetId(item.phone || '');
         if (!cleanPhone) continue;
         this.blacklistedNumbers.add(cleanPhone);
         this.entries.set(cleanPhone, { ...item, phone: cleanPhone });
@@ -44,7 +44,7 @@ export class BlacklistManager {
   }
 
   public isBlacklisted(phone: string): boolean {
-    const clean = normalizePhoneDigits(phone) || (phone || '').replace(/\D/g, '');
+    const clean = getLooseTargetId(phone);
     if (!clean) return false;
     return this.blacklistedNumbers.has(clean);
   }
@@ -74,7 +74,7 @@ export class BlacklistManager {
 
   public async add(phone: string, reason = 'Exclusión manual'): Promise<BlacklistEntry | null> {
     if (!this.isLoaded) await this.init();
-    const clean = normalizePhoneDigits(phone);
+    const clean = getCanonicalTargetId(phone);
     if (!clean) return null;
 
     const entry: BlacklistEntry = {
@@ -90,7 +90,7 @@ export class BlacklistManager {
 
   public async remove(phone: string): Promise<void> {
     if (!this.isLoaded) await this.init();
-    const clean = (phone || '').replace(/\D/g, '');
+    const clean = getLooseTargetId(phone);
     if (!clean) return;
     this.blacklistedNumbers.delete(clean);
     this.entries.delete(clean);
@@ -103,12 +103,31 @@ export class BlacklistManager {
 
   private save(): Promise<void> {
     const data = Array.from(this.entries.values());
-    const tmpPath = `${this.filePath}.tmp`;
-    this.writeQueue = this.writeQueue.then(async () => {
-      await fs.mkdir(path.dirname(this.filePath), { recursive: true });
-      await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
-      await fs.rename(tmpPath, this.filePath);
-    });
-    return this.writeQueue;
+    const writeOp = this.writeQueue
+      .catch(() => {})
+      .then(async () => {
+        await fs.mkdir(path.dirname(this.filePath), { recursive: true });
+        const tmpPath = `${this.filePath}.${Date.now()}.tmp`;
+        await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
+        let lastErr: unknown;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          try {
+            await fs.rename(tmpPath, this.filePath);
+            return;
+          } catch (err: unknown) {
+            lastErr = err;
+            const code = (err as { code?: string })?.code;
+            if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+              await new Promise((r) => setTimeout(r, 40 * (attempt + 1)));
+              continue;
+            }
+            break;
+          }
+        }
+        await fs.unlink(tmpPath).catch(() => {});
+        throw lastErr;
+      });
+    this.writeQueue = writeOp.catch(() => {});
+    return writeOp;
   }
 }

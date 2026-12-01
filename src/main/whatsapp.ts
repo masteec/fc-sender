@@ -1,14 +1,18 @@
 import electron from 'electron';
 import type { BrowserWindow } from 'electron';
+import fs from 'fs/promises';
 import path from 'path';
-const { ipcMain, app, shell } = electron;
+const { ipcMain, app, shell, dialog } = electron;
 
 import { BulkSenderService, type SendTask, type BulkSenderConfig } from './bulkSender';
 import { BlacklistManager } from './services/blacklistManager';
 import { CampaignQueueStore } from './services/queueStore';
 import { SettingsManager, type AppSettings } from './services/settingsManager';
+import { LeadIndexStore } from './services/leadIndexStore';
+import { LeadExtractorService } from './services/leadExtractorService';
 import { EmbeddedEvolutionService, type EvolutionConnectionPayload } from './transport/EmbeddedEvolutionService';
-import { normalizePhoneDigits } from '../shared/phoneUtils';
+import { formatRecipientLabel, isLidRecipient, normalizePhoneDigits, stripJidDevice } from '../shared/phoneUtils';
+import type { ExtractedLead, LeadExcelExportResult, LeadExtractionFilter, LeadSyncStatus } from '../shared/leadTypes';
 
 export class WhatsAppService {
   private window: BrowserWindow;
@@ -18,6 +22,8 @@ export class WhatsAppService {
   private blacklist: BlacklistManager;
   private queueStore: CampaignQueueStore;
   private settingsManager: SettingsManager;
+  private leadIndexStore: LeadIndexStore;
+  private leadExtractor: LeadExtractorService;
   private currentStatus: EvolutionConnectionPayload = {
     status: 'CONNECTING',
     message: 'Iniciando motor Evolution...'
@@ -34,6 +40,7 @@ export class WhatsAppService {
     this.blacklist = new BlacklistManager(this.storageDir);
     this.queueStore = new CampaignQueueStore(this.storageDir);
     this.settingsManager = new SettingsManager(this.storageDir);
+    this.leadIndexStore = new LeadIndexStore(this.storageDir, (status) => this.emitLeadSyncStatus(status));
 
     this.blacklist.init().catch(console.error);
     this.queueStore.init().catch(console.error);
@@ -42,9 +49,16 @@ export class WhatsAppService {
     this.evolution = new EmbeddedEvolutionService(
       authDir,
       (payload) => this.emitStatus(payload),
-      (senderDigits, text) => {
-        void this.handleIncomingMessage(senderDigits, text);
-      }
+      (senderIds, text) => {
+        void this.handleIncomingMessage(senderIds, text);
+      },
+      this.leadIndexStore
+    );
+
+    this.leadExtractor = new LeadExtractorService(
+      this.leadIndexStore,
+      this.blacklist,
+      (lidJid) => this.evolution.resolveLidToPhone(lidJid)
     );
 
     this.bulkSender = new BulkSenderService(
@@ -68,14 +82,45 @@ export class WhatsAppService {
     }
   }
 
-  private async handleIncomingMessage(senderDigits: string, text: string) {
-    if (!this.blacklist.isOptOutKeyword(text)) return;
-    if (this.blacklist.isBlacklisted(senderDigits)) return;
+  private emitLeadSyncStatus(status: LeadSyncStatus) {
+    if (this.window && !this.window.isDestroyed()) {
+      this.window.webContents.send('leads-sync-status', status);
+    }
+  }
 
-    const added = await this.blacklist.add(senderDigits, `Baja automática ("${text.slice(0, 30)}")`);
-    if (added && this.window && !this.window.isDestroyed()) {
+  private async handleIncomingMessage(senderIds: string[], text: string) {
+    if (!this.blacklist.isOptOutKeyword(text)) return;
+
+    const targets = new Set<string>();
+    for (const rawId of senderIds) {
+      if (!rawId) continue;
+      targets.add(rawId);
+      if (isLidRecipient(rawId)) {
+        const mappedPhone =
+          this.leadIndexStore.resolveKnownPhoneForLid(rawId) ||
+          (await this.evolution.resolveLidToPhone(rawId));
+        if (mappedPhone) {
+          targets.add(mappedPhone);
+          this.leadIndexStore.cacheResolvedLidMapping(rawId, mappedPhone);
+        }
+      } else {
+        const mappedLid = this.leadIndexStore.resolveKnownLidForPhone(rawId);
+        if (mappedLid) targets.add(mappedLid);
+      }
+    }
+
+    let primaryAdded: { phone: string } | null = null;
+    for (const target of targets) {
+      if (this.blacklist.isBlacklisted(target)) continue;
+      const added = await this.blacklist.add(target, `Baja automática ("${text.slice(0, 30)}")`);
+      if (added && !primaryAdded) {
+        primaryAdded = added;
+      }
+    }
+
+    if (primaryAdded && this.window && !this.window.isDestroyed()) {
       this.window.webContents.send('bulk-log', {
-        msg: `[OPT-OUT AUTOMÁTICO] +${added.phone} respondió "${text.slice(0, 30)}" y fue añadido a exclusiones.`,
+        msg: `[OPT-OUT AUTOMÁTICO] ${formatRecipientLabel(primaryAdded.phone)} respondió "${text.slice(0, 30)}" y fue añadido a exclusiones.`,
         type: 'warn'
       });
       this.window.webContents.send('blacklist-updated');
@@ -88,12 +133,28 @@ export class WhatsAppService {
     verified: boolean;
     blacklisted: boolean;
   }> {
+    await this.blacklist.init();
+
+    if (isLidRecipient(rawPhone)) {
+      const cleanLid = stripJidDevice(rawPhone).toLowerCase();
+      const userPart = cleanLid.slice(0, cleanLid.indexOf('@'));
+      if (!userPart) {
+        return { phone: cleanLid, valid: false, verified: true, blacklisted: false };
+      }
+      const blacklisted = this.blacklist.isBlacklisted(cleanLid);
+      return {
+        phone: cleanLid,
+        valid: !blacklisted,
+        verified: this.evolution.isReady(),
+        blacklisted
+      };
+    }
+
     const clean = normalizePhoneDigits(rawPhone) || (rawPhone || '').replace(/\D/g, '');
     if (!clean || clean.length < 7) {
       return { phone: `+${clean}`, valid: false, verified: true, blacklisted: false };
     }
 
-    await this.blacklist.init();
     const blacklisted = this.blacklist.isBlacklisted(clean);
     if (!this.evolution.isReady()) {
       return { phone: `+${clean}`, valid: true, verified: false, blacklisted };
@@ -133,7 +194,10 @@ export class WhatsAppService {
       'blacklist-add',
       'blacklist-remove',
       'logs-open-folder',
-      'reports-open-file'
+      'reports-open-file',
+      'leads-get-sync-status',
+      'leads-extract',
+      'leads-export-excel'
     ];
     for (const ch of handlers) {
       ipcMain.removeHandler(ch);
@@ -270,6 +334,86 @@ export class WhatsAppService {
         shell.showItemInFolder(filePath);
       }
       return true;
+    });
+
+    ipcMain.handle('leads-get-sync-status', () => {
+      return this.leadIndexStore.getSyncStatus();
+    });
+
+    ipcMain.handle('leads-extract', async (_event, filter: LeadExtractionFilter) => {
+      if (!this.evolution.isReady()) {
+        return {
+          ok: false,
+          error: 'Conecta tu cuenta de WhatsApp antes de extraer leads.',
+          leads: [],
+          totalFound: 0,
+          phoneCount: 0,
+          lidOnlyCount: 0,
+          excludedSavedCount: 0,
+          excludedBlacklistedCount: 0
+        };
+      }
+      await this.blacklist.init();
+      return this.leadExtractor.extractLeads(filter);
+    });
+
+    ipcMain.handle('leads-export-excel', async (_event, leads: ExtractedLead[]): Promise<LeadExcelExportResult> => {
+      const built = LeadExtractorService.buildLeadsExcelBuffer(leads || []);
+      if (built.exportedCount === 0) {
+        return {
+          ok: false,
+          exportedCount: 0,
+          omittedLidCount: built.omittedLidCount,
+          error: 'No hay leads con número telefónico resoluble para exportar.'
+        };
+      }
+
+      const today = new Date();
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const defaultName = `Leads_WhatsApp_${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}.xlsx`;
+
+      if (!this.window || this.window.isDestroyed()) {
+        return {
+          ok: false,
+          canceled: true,
+          exportedCount: 0,
+          omittedLidCount: built.omittedLidCount
+        };
+      }
+
+      const saveRes = await dialog.showSaveDialog(this.window, {
+        title: 'Guardar base de leads en Excel',
+        defaultPath: path.join(app.getPath('downloads'), defaultName),
+        filters: [{ name: 'Excel (.xlsx)', extensions: ['xlsx'] }]
+      });
+
+      if (saveRes.canceled || !saveRes.filePath) {
+        return {
+          ok: false,
+          canceled: true,
+          exportedCount: 0,
+          omittedLidCount: built.omittedLidCount
+        };
+      }
+
+      try {
+        await fs.writeFile(saveRes.filePath, built.buffer);
+        shell.showItemInFolder(saveRes.filePath);
+        return {
+          ok: true,
+          filePath: saveRes.filePath,
+          exportedCount: built.exportedCount,
+          omittedLidCount: built.omittedLidCount
+        };
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'No se pudo guardar el archivo Excel.';
+        return {
+          ok: false,
+          exportedCount: 0,
+          omittedLidCount: built.omittedLidCount,
+          error: `Error al guardar archivo (verifica que no esté abierto): ${msg}`
+        };
+      }
     });
 
     ipcMain.on('open-external', (_event, rawUrl: string) => {

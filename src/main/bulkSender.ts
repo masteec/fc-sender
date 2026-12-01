@@ -15,6 +15,7 @@ import { GracefulShutdownHandler } from './services/shutdownHandler';
 import { BlacklistManager } from './services/blacklistManager';
 import type { AppSettings } from './services/settingsManager';
 import type { ITransportService, SendResult } from './transport/ITransportService';
+import { formatRecipientLabel, getLooseTargetId } from '../shared/phoneUtils';
 
 export interface SendTask {
   number: string;
@@ -142,7 +143,7 @@ export class BulkSenderService {
     const seen = new Set<string>();
     const unique: SendTask[] = [];
     for (const t of tasks) {
-      const clean = (t.number || '').replace(/\D/g, '');
+      const clean = getLooseTargetId(t.number || '');
       if (!clean || seen.has(clean)) continue;
       seen.add(clean);
       unique.push({ ...t, number: clean });
@@ -562,7 +563,7 @@ export class BulkSenderService {
             avgTextLength: itemTextLen,
             hasMedia
           });
-          this.emitDelayWithEta(estSendMs, `Enviando a +${task.phone}...`, sendEta);
+          this.emitDelayWithEta(estSendMs, `Enviando a ${formatRecipientLabel(task.phone)}...`, sendEta);
 
           const itemStartTime = Date.now();
           let result: SendResult;

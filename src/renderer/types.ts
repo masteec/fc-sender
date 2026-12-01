@@ -1,11 +1,31 @@
+import type {
+  ExtractedLead,
+  LeadExcelExportResult,
+  LeadExtractionFilter,
+  LeadExtractionResult,
+  LeadSyncStatus
+} from '../shared/leadTypes';
+
+export type {
+  ExtractedLead,
+  LeadExcelExportResult,
+  LeadExtractionFilter,
+  LeadExtractionResult,
+  LeadMessageDirection,
+  LeadSyncPhase,
+  LeadSyncStatus
+} from '../shared/leadTypes';
+
 export type NavTab = 'campaign' | 'logs' | 'blacklist' | 'protection' | 'updates';
 
 export type ContactValidationStatus = 'unknown' | 'checking' | 'valid' | 'invalid' | 'blacklisted';
 
 export interface ContactItem {
-  phone: string; // +digits
+  phone: string; // +digits o xxxx@lid
   localNumber?: string;
   countryDial?: string;
+  name?: string;
+  lidJid?: string;
   validation?: ContactValidationStatus;
 }
 
@@ -190,6 +210,11 @@ declare global {
         callback: (data: { msg: string; type: 'info' | 'success' | 'error' | 'warn' }) => void
       ) => () => void;
       onBulkSenderFinish: (callback: (data: BulkFinishData) => void) => () => void;
+
+      getLeadSyncStatus: () => Promise<LeadSyncStatus>;
+      onLeadSyncStatus: (callback: (data: LeadSyncStatus) => void) => () => void;
+      extractLeads: (filter: LeadExtractionFilter) => Promise<LeadExtractionResult>;
+      exportLeadsExcel: (leads: ExtractedLead[]) => Promise<LeadExcelExportResult>;
     };
   }
 }

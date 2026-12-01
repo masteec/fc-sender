@@ -7,8 +7,15 @@ import { BlacklistView } from './components/BlacklistView';
 import { ProtectionView } from './components/ProtectionView';
 import { UpdatesView } from './components/UpdatesView';
 import { QrAuthModal } from './components/QrAuthModal';
+import { LeadExtractorModal } from './components/LeadExtractorModal';
 import { ConfirmDialog, ToastContainer } from './components/ToastContainer';
-import { detectAndFormatPhone, replacePhoneCountryCode } from '../shared/phoneUtils';
+import {
+  detectAndFormatPhone,
+  formatRecipientLabel,
+  getLooseTargetId,
+  isLidRecipient,
+  replacePhoneCountryCode
+} from '../shared/phoneUtils';
 import type {
   ActiveDelayState,
   AppSettingsData,
@@ -16,6 +23,8 @@ import type {
   BulkFinishData,
   BulkUpdateData,
   ContactItem,
+  ExtractedLead,
+  LeadSyncStatus,
   LogEntry,
   NavTab,
   QueueSummary,
@@ -48,7 +57,17 @@ const DEFAULT_SETTINGS: AppSettingsData = {
 function loadInitialContacts(): ContactItem[] {
   try {
     const v3 = localStorage.getItem('ws_contacts_v3');
-    if (v3) return JSON.parse(v3) as ContactItem[];
+    if (v3) {
+      const parsed = JSON.parse(v3) as unknown;
+      if (Array.isArray(parsed)) {
+        return parsed
+          .filter((c): c is ContactItem => Boolean(c && typeof (c as ContactItem).phone === 'string' && (c as ContactItem).phone.trim().length > 0))
+          .map((c) => ({
+            ...c,
+            validation: c.validation === 'checking' ? 'unknown' : c.validation
+          }));
+      }
+    }
     const v2 = localStorage.getItem('ws_contacts_v2');
     if (v2) {
       const arr = JSON.parse(v2) as { phone: string }[];
@@ -90,10 +109,18 @@ function App() {
     message: 'Iniciando motor Evolution...'
   });
   const [qrModalDismissed, setQrModalDismissed] = useState(false);
+  const [isLeadExtractorOpen, setIsLeadExtractorOpen] = useState(false);
+  const [leadSyncStatus, setLeadSyncStatus] = useState<LeadSyncStatus>({
+    phase: 'disconnected',
+    percent: 0,
+    chatsIndexed: 0,
+    messagesIndexed: 0,
+    message: 'WhatsApp desconectado'
+  });
 
   const [settings, setSettings] = useState<AppSettingsData>(DEFAULT_SETTINGS);
   const [settingsRevision, setSettingsRevision] = useState(0);
-  const [appVersion, setAppVersion] = useState('2.1.2');
+  const [appVersion, setAppVersion] = useState('2.2.0');
   const [updaterStatus, setUpdaterStatus] = useState<UpdaterStatus>({ state: 'idle' });
 
   const [contacts, setContacts] = useState<ContactItem[]>(loadInitialContacts);
@@ -187,25 +214,29 @@ function App() {
       );
       try {
         const results = await window.electronAPI.checkWhatsAppBatch(phones);
+        const uniquePhones = Array.from(new Set(phones));
         let validCount = 0;
         let invalidCount = 0;
         let blacklistedCount = 0;
+
+        for (const p of uniquePhones) {
+          const check = results[p];
+          if (!check) continue;
+          if (check.blacklisted) {
+            blacklistedCount++;
+          } else if (check.verified) {
+            if (check.valid) validCount++;
+            else invalidCount++;
+          }
+        }
 
         setContacts((prev) =>
           prev.map((c) => {
             const check = results[c.phone];
             if (!check) return c;
-            if (check.blacklisted) {
-              blacklistedCount++;
-              return { ...c, validation: 'blacklisted' };
-            }
+            if (check.blacklisted) return { ...c, validation: 'blacklisted' };
             if (!check.verified) return { ...c, validation: 'unknown' };
-            if (check.valid) {
-              validCount++;
-              return { ...c, validation: 'valid' };
-            }
-            invalidCount++;
-            return { ...c, validation: 'invalid' };
+            return { ...c, validation: check.valid ? 'valid' : 'invalid' };
           })
         );
 
@@ -236,19 +267,19 @@ function App() {
   }, [isDark]);
 
   useEffect(() => {
-    localStorage.setItem('ws_msg', messageText);
-    localStorage.setItem('ws_contacts_v3', JSON.stringify(contacts));
-    localStorage.setItem('ws_minD_v2', minDelay.toString());
-    localStorage.setItem('ws_maxD_v2', maxDelay.toString());
-    localStorage.setItem('ws_spintax_tags', JSON.stringify(spintaxTags));
     try {
+      localStorage.setItem('ws_msg', messageText);
+      localStorage.setItem('ws_contacts_v3', JSON.stringify(contacts));
+      localStorage.setItem('ws_minD_v2', minDelay.toString());
+      localStorage.setItem('ws_maxD_v2', maxDelay.toString());
+      localStorage.setItem('ws_spintax_tags', JSON.stringify(spintaxTags));
       if (mediaPreview && mediaType === 'image' && mediaPreview.startsWith('data:')) {
         localStorage.setItem('ws_imgPrev', mediaPreview);
       } else if (!mediaPreview) {
         localStorage.removeItem('ws_imgPrev');
       }
     } catch {
-      // ignore quota exceeded for large preview images
+      // ignore quota exceeded for large contact lists or preview images
     }
   }, [messageText, contacts, minDelay, maxDelay, mediaPreview, mediaType, spintaxTags]);
 
@@ -260,6 +291,7 @@ function App() {
     api.getSettings();
     api.getAppVersion().then(setAppVersion).catch(() => {});
     api.getUpdaterStatus().then(setUpdaterStatus).catch(() => {});
+    api.getLeadSyncStatus().then(setLeadSyncStatus).catch(() => {});
     Promise.all([api.getQueueSummary(), api.getBlacklist()])
       .then(([q, bl]) => {
         setQueueSummary(q);
@@ -272,6 +304,8 @@ function App() {
       setWaStatus(data);
       if (data.status === 'READY') {
         setQrModalDismissed(false);
+      } else {
+        setIsLeadExtractorOpen(false);
       }
     });
 
@@ -281,6 +315,7 @@ function App() {
     });
 
     const unsubUpdater = api.onUpdaterStatus((data) => setUpdaterStatus(data));
+    const unsubLeadSync = api.onLeadSyncStatus((data) => setLeadSyncStatus(data));
 
     const unsubBlacklist = api.onBlacklistUpdated(() => {
       void refreshQueueAndBlacklist();
@@ -298,26 +333,31 @@ function App() {
 
     const unsubProgress = api.onBulkSenderProgress((data) => {
       setActiveDelay(null);
+      const targetKey = getLooseTargetId(data.number);
       if (data.status === 'success') {
-        appendLog(`✓ Entregado a ${data.number}${data.latencyMs ? ` · ${data.latencyMs}ms` : ''}`, 'success');
+        appendLog(`✓ Entregado a ${formatRecipientLabel(data.number)}${data.latencyMs ? ` · ${data.latencyMs}ms` : ''}`, 'success');
       } else if (data.status === 'skipped') {
-        appendLog(`↷ Omitido ${data.number}: ${data.error || 'Excluido'}`, 'warn');
-        setContacts((prev) =>
-          prev.map((c) =>
-            c.phone.replace(/\D/g, '') === data.number.replace(/\D/g, '')
-              ? { ...c, validation: 'invalid' }
-              : c
-          )
-        );
+        appendLog(`↷ Omitido ${formatRecipientLabel(data.number)}: ${data.error || 'Excluido'}`, 'warn');
+        if (targetKey) {
+          setContacts((prev) =>
+            prev.map((c) =>
+              getLooseTargetId(c.phone) === targetKey
+                ? { ...c, validation: 'invalid' }
+                : c
+            )
+          );
+        }
       } else {
-        appendLog(`✗ Error en ${data.number}: ${data.error || 'Fallo de entrega'}`, 'error');
-        setContacts((prev) =>
-          prev.map((c) =>
-            c.phone.replace(/\D/g, '') === data.number.replace(/\D/g, '')
-              ? { ...c, validation: 'invalid' }
-              : c
-          )
-        );
+        appendLog(`✗ Error en ${formatRecipientLabel(data.number)}: ${data.error || 'Fallo de entrega'}`, 'error');
+        if (targetKey) {
+          setContacts((prev) =>
+            prev.map((c) =>
+              getLooseTargetId(c.phone) === targetKey
+                ? { ...c, validation: 'invalid' }
+                : c
+            )
+          );
+        }
       }
     });
 
@@ -359,6 +399,7 @@ function App() {
       unsubStatus();
       unsubSettings();
       unsubUpdater();
+      unsubLeadSync();
       unsubBlacklist();
       unsubUpdate();
       unsubProgress();
@@ -369,37 +410,130 @@ function App() {
   }, [appendLog, notify, refreshQueueAndBlacklist]);
 
   const handleAddContacts = useCallback(
-    (incoming: ContactItem[]) => {
+    (incoming: ContactItem[], options?: { skipVerification?: boolean; silentDuplicateToast?: boolean }) => {
       const addedPhones: string[] = [];
       const dupPhones: string[] = [];
 
-      setContacts((prev) => {
-        const existingMap = new Map<string, ContactItem>();
-        for (const c of prev) existingMap.set(c.phone, c);
+      const existingKeyToPhone = new Map<string, string>();
+      for (const c of contacts) {
+        const key = getLooseTargetId(c.phone);
+        if (key) existingKeyToPhone.set(key, c.phone);
+        if (c.lidJid) existingKeyToPhone.set(getLooseTargetId(c.lidJid), c.phone);
+      }
 
-        for (const item of incoming) {
-          if (existingMap.has(item.phone)) {
-            dupPhones.push(item.phone);
-          } else {
-            existingMap.set(item.phone, item);
-            addedPhones.push(item.phone);
-          }
+      const toAppend: ContactItem[] = [];
+      for (const item of incoming) {
+        const primaryKey = getLooseTargetId(item.phone);
+        const altLidKey = item.lidJid ? getLooseTargetId(item.lidJid) : '';
+        const existingMatch =
+          (primaryKey ? existingKeyToPhone.get(primaryKey) : undefined) ||
+          (altLidKey ? existingKeyToPhone.get(altLidKey) : undefined);
+
+        if (!primaryKey || existingMatch) {
+          if (existingMatch) dupPhones.push(existingMatch);
+          continue;
         }
-        return Array.from(existingMap.values());
-      });
+        existingKeyToPhone.set(primaryKey, item.phone);
+        if (altLidKey) existingKeyToPhone.set(altLidKey, item.phone);
+        toAppend.push(item);
+        addedPhones.push(item.phone);
+      }
+
+      if (toAppend.length > 0) {
+        setContacts((prev) => {
+          const seen = new Set<string>();
+          for (const c of prev) {
+            const key = getLooseTargetId(c.phone);
+            if (key) seen.add(key);
+            if (c.lidJid) seen.add(getLooseTargetId(c.lidJid));
+          }
+          const next = [...prev];
+          for (const item of toAppend) {
+            const pk = getLooseTargetId(item.phone);
+            const ak = item.lidJid ? getLooseTargetId(item.lidJid) : '';
+            if (!pk || seen.has(pk) || (ak && seen.has(ak))) continue;
+            seen.add(pk);
+            if (ak) seen.add(ak);
+            next.push(item);
+          }
+          return next;
+        });
+      }
 
       if (dupPhones.length > 0) {
         setHighlightedDuplicates(dupPhones);
         setTimeout(() => setHighlightedDuplicates([]), 1500);
-        notify('Números duplicados omitidos', `${dupPhones.length} número(s) ya estaban en la lista.`, 'info');
+        if (!options?.silentDuplicateToast) {
+          notify('Números duplicados omitidos', `${dupPhones.length} contacto(s) ya estaban en la lista.`, 'info');
+        }
       }
 
-      if (addedPhones.length > 0) {
-        void verifyPhonesAgainstWhatsApp(addedPhones);
+      if (addedPhones.length > 0 && !options?.skipVerification) {
+        const verifiable = addedPhones.filter((p) => !isLidRecipient(p));
+        if (verifiable.length > 0) {
+          void verifyPhonesAgainstWhatsApp(verifiable);
+        }
       }
+
+      return { addedCount: addedPhones.length, duplicateCount: dupPhones.length };
     },
-    [notify, verifyPhonesAgainstWhatsApp]
+    [contacts, notify, verifyPhonesAgainstWhatsApp]
   );
+
+  const handleAddExtractedLeads = useCallback(
+    (leads: ExtractedLead[]) => {
+      const items: ContactItem[] = [];
+      for (const lead of leads) {
+        const treatAsLid = lead.isLid || isLidRecipient(lead.targetId);
+        if (!treatAsLid) {
+          const rawPhone = lead.phone || `+${lead.targetId.replace(/\D/g, '')}`;
+          const detected = detectAndFormatPhone(rawPhone);
+          if (!detected) continue;
+          items.push({
+            phone: detected.phone,
+            localNumber: detected.localNumber,
+            countryDial: detected.countryDial,
+            name: lead.name || undefined,
+            lidJid: lead.lidJid,
+            validation: 'valid'
+          });
+        } else {
+          items.push({
+            phone: lead.targetId,
+            name: lead.name || undefined,
+            lidJid: lead.lidJid || lead.targetId,
+            validation: 'valid'
+          });
+        }
+      }
+      const stats = handleAddContacts(items, { skipVerification: true, silentDuplicateToast: true });
+      if (stats.addedCount > 0) {
+        notify(
+          'Leads agregados a FCSender',
+          `${stats.addedCount} lead(s) cargados en la audiencia.${
+            stats.duplicateCount > 0 ? ` ${stats.duplicateCount} duplicado(s) omitidos.` : ''
+          }`,
+          'success'
+        );
+      } else if (stats.duplicateCount > 0) {
+        notify('Sin nuevos leads', `Todos los ${stats.duplicateCount} lead(s) ya estaban en la lista.`, 'info');
+      }
+      return stats;
+    },
+    [handleAddContacts, notify]
+  );
+
+  const handleRelinkForHistory = useCallback(async () => {
+    if (!window.electronAPI) return;
+    const res = await window.electronAPI.logoutWhatsApp();
+    if (!res.ok && res.message) {
+      notify('No disponible', res.message, 'warn');
+      return;
+    }
+    setIsLeadExtractorOpen(false);
+    setQrModalDismissed(false);
+    notify('Revinculación iniciada', 'Escanea el nuevo código QR para sincronizar tu historial.', 'info');
+  }, [notify]);
 
   const handleChangeContactCountry = useCallback(
     async (oldPhone: string, newDial: string) => {
@@ -466,10 +600,12 @@ function App() {
       notify('Vincula tu WhatsApp', 'Escanea el código QR para verificar los números.', 'warn');
       return;
     }
-    void verifyPhonesAgainstWhatsApp(
-      contacts.map((c) => c.phone),
-      true
-    );
+    const verifiable = contacts.filter((c) => !isLidRecipient(c.phone)).map((c) => c.phone);
+    if (verifiable.length === 0) {
+      notify('Sin números por verificar', 'Los IDs privados de WhatsApp (@lid) ya provienen de chats activos.', 'info');
+      return;
+    }
+    void verifyPhonesAgainstWhatsApp(verifiable, true);
   }, [contacts, waStatus.status, notify, verifyPhonesAgainstWhatsApp]);
 
   const handleSaveSafety = async (safety: SafetySettings) => {
@@ -497,7 +633,7 @@ function App() {
 
     setLastFinishReport(null);
     const tasks: SendTask[] = contacts.map((c) => ({
-      number: c.phone.replace(/\D/g, ''),
+      number: isLidRecipient(c.phone) ? c.phone : c.phone.replace(/\D/g, ''),
       text: messageText
     }));
 
@@ -587,7 +723,7 @@ function App() {
     const added = await window.electronAPI.addToBlacklist(phone, reason);
     if (added) {
       await refreshQueueAndBlacklist();
-      notify('Número excluido', `+${added.phone} no recibirá futuras campañas.`, 'success');
+      notify('Contacto excluido', `${formatRecipientLabel(added.phone)} no recibirá futuras campañas.`, 'success');
     } else {
       notify('Número inválido', 'Ingresa al menos 7 dígitos válidos para excluir.', 'warn');
     }
@@ -597,7 +733,7 @@ function App() {
     if (!window.electronAPI) return;
     await window.electronAPI.removeFromBlacklist(phone);
     await refreshQueueAndBlacklist();
-    notify('Exclusión eliminada', `+${phone} fue removido de la lista.`, 'info');
+    notify('Exclusión eliminada', `${formatRecipientLabel(phone)} fue removido de la lista.`, 'info');
   };
 
   const handleCheckUpdates = async () => {
@@ -716,6 +852,8 @@ function App() {
                   })
                 }
                 onOpenProtectionTab={() => setActiveTab('protection')}
+                isWhatsAppReady={waStatus.status === 'READY'}
+                onOpenLeadExtractor={() => setIsLeadExtractorOpen(true)}
                 onNotify={notify}
                 isDark={isDark}
               />
@@ -787,6 +925,17 @@ function App() {
         waStatus={waStatus}
         onClose={() => setQrModalDismissed(true)}
         isDark={isDark}
+      />
+
+      <LeadExtractorModal
+        open={isLeadExtractorOpen}
+        onClose={() => setIsLeadExtractorOpen(false)}
+        syncStatus={leadSyncStatus}
+        isSending={bulkProgress.isSending}
+        isDark={isDark}
+        onRelinkForHistory={handleRelinkForHistory}
+        onAddLeadsToSender={handleAddExtractedLeads}
+        onNotify={notify}
       />
 
       <ConfirmDialog

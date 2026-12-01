@@ -1,6 +1,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import * as XLSX from 'xlsx';
+import { formatRecipientLabel } from '../../shared/phoneUtils';
 
 export interface CampaignExcelRow {
   phone: string;
@@ -58,7 +59,7 @@ export class ExcelReportGenerator {
     XLSX.utils.book_append_sheet(wb, summarySheet, 'Resumen');
 
     const detailRows = input.rows.map((r) => ({
-      Teléfono: `+${r.phone.replace(/\D/g, '')}`,
+      Teléfono: formatRecipientLabel(r.phone),
       Estado: r.status,
       Hora: r.timestamp,
       'Latencia (ms)': r.latencyMs ?? 0,
