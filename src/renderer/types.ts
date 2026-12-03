@@ -1,12 +1,16 @@
 import type {
-  ExtractedLead,
-  LeadExcelExportResult,
-  LeadExtractionFilter,
-  LeadExtractionResult,
-  LeadSyncStatus
-} from '../shared/leadTypes';
-
-export type {
+  ActiveDelayState,
+  BulkUpdateData,
+  ContactItem,
+  ContactValidationStatus,
+  SpintaxTag
+} from '../shared/campaignTypes';
+import type {
+  CampaignDraftState,
+  CampaignMediaMeta,
+  CompanionPairingState
+} from '../shared/companionProtocol';
+import type {
   ExtractedLead,
   LeadExcelExportResult,
   LeadExtractionFilter,
@@ -16,18 +20,25 @@ export type {
   LeadSyncStatus
 } from '../shared/leadTypes';
 
-export type NavTab = 'campaign' | 'logs' | 'blacklist' | 'protection' | 'updates';
+export type {
+  ActiveDelayState,
+  BulkUpdateData,
+  CampaignDraftState,
+  CampaignMediaMeta,
+  CompanionPairingState,
+  ContactItem,
+  ContactValidationStatus,
+  ExtractedLead,
+  LeadExcelExportResult,
+  LeadExtractionFilter,
+  LeadExtractionResult,
+  LeadMessageDirection,
+  LeadSyncPhase,
+  LeadSyncStatus,
+  SpintaxTag
+};
 
-export type ContactValidationStatus = 'unknown' | 'checking' | 'valid' | 'invalid' | 'blacklisted';
-
-export interface ContactItem {
-  phone: string; // +digits o xxxx@lid
-  localNumber?: string;
-  countryDial?: string;
-  name?: string;
-  lidJid?: string;
-  validation?: ContactValidationStatus;
-}
+export type NavTab = 'campaign' | 'logs' | 'blacklist' | 'protection' | 'remote' | 'updates';
 
 export interface WhatsAppStatus {
   status: 'DISCONNECTED' | 'CONNECTING' | 'READY';
@@ -69,17 +80,6 @@ export interface BulkSenderConfig {
   sharedMediaPath?: string;
   sharedMediaType?: 'image' | 'video';
   sharedMediaExt?: string;
-}
-
-export interface BulkUpdateData {
-  queued: number;
-  total: number;
-  processed: number;
-  successCount: number;
-  errorCount: number;
-  skippedCount: number;
-  isSending: boolean;
-  etaSeconds?: number;
 }
 
 export interface BulkFinishData {
@@ -130,11 +130,6 @@ export interface UpdaterStatus {
   message?: string;
 }
 
-export interface SpintaxTag {
-  label: string;
-  value: string;
-}
-
 export interface ToastItem {
   id: string;
   title: string;
@@ -147,13 +142,6 @@ export interface SheetImportPreview {
   headers: string[];
   rows: string[][];
   phoneColIndex: number;
-}
-
-export interface ActiveDelayState {
-  delay: number;
-  reason: string;
-  etaSeconds?: number;
-  startedAtMs?: number;
 }
 
 declare global {
@@ -180,9 +168,43 @@ declare global {
       startBulkSend: (tasks: SendTask[], config: BulkSenderConfig) => void;
       resumeBulkSend: (config: BulkSenderConfig) => void;
       retryFailedSend: (config: BulkSenderConfig) => void;
+      pauseBulkSend: () => void;
+      resumePausedSend: () => void;
       stopBulkSend: () => void;
       getQueueSummary: () => Promise<QueueSummary>;
       clearQueue: () => Promise<QueueSummary>;
+
+      getCampaignDraft: () => Promise<CampaignDraftState>;
+      migrateCampaignDraft: (patch: {
+        messageText?: string;
+        contacts?: ContactItem[];
+        minDelay?: number;
+        maxDelay?: number;
+        spintaxTags?: SpintaxTag[];
+      }) => Promise<CampaignDraftState>;
+      patchCampaignDraft: (patch: {
+        messageText?: string;
+        contacts?: ContactItem[];
+        minDelay?: number;
+        maxDelay?: number;
+        spintaxTags?: SpintaxTag[];
+        media?: CampaignMediaMeta;
+      }) => Promise<{ ok: boolean; blocked?: boolean; reason?: string; draft: CampaignDraftState }>;
+      setDraftMediaFromFile: (
+        input: {
+          localPath: string;
+          fileName: string;
+          mediaType: 'image' | 'video';
+          mimeType: string;
+          ext: string;
+        } | null
+      ) => Promise<{ ok: boolean; blocked?: boolean; reason?: string; draft: CampaignDraftState }>;
+      onDraftUpdated: (callback: (draft: CampaignDraftState) => void) => () => void;
+
+      getCompanionStatus: () => Promise<CompanionPairingState>;
+      generateCompanionCode: () => Promise<{ ok: boolean; error?: string; status: CompanionPairingState }>;
+      revokeCompanionPhone: () => Promise<{ ok: boolean; status: CompanionPairingState }>;
+      onCompanionStatusUpdated: (callback: (status: CompanionPairingState) => void) => () => void;
 
       getBlacklist: () => Promise<{ entries: BlacklistEntry[]; keywords: string[] }>;
       addToBlacklist: (phone: string, reason?: string) => Promise<BlacklistEntry | null>;

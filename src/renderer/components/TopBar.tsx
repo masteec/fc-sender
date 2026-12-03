@@ -1,4 +1,4 @@
-import { Download, Moon, Play, Square, Sun } from 'lucide-react';
+import { Download, Moon, Pause, Play, Square, Sun } from 'lucide-react';
 import type { NavTab, UpdaterStatus } from '../types';
 
 interface TopBarProps {
@@ -6,11 +6,14 @@ interface TopBarProps {
   updaterStatus: UpdaterStatus;
   isDark: boolean;
   isSending: boolean;
+  isPaused?: boolean;
   contactsCount: number;
   queuedCount: number;
   canStartCampaign: boolean;
   onToggleTheme: () => void;
   onStartSend: () => void;
+  onPauseSend?: () => void;
+  onResumePausedSend?: () => void;
   onStopSend: () => void;
   onInstallUpdate: () => void;
 }
@@ -32,6 +35,10 @@ const TAB_TITLES: Record<NavTab, { title: string; subtitle: string }> = {
     title: 'Centro de Protección Anti-Spam',
     subtitle: 'Reglas de cadencia, pausas adaptativas y salvaguardas de cuenta'
   },
+  remote: {
+    title: 'Vinculación Remota',
+    subtitle: 'Controla campañas y extrae leads desde tu celular vinculado'
+  },
   updates: {
     title: 'Actualizaciones',
     subtitle: 'Verifica e instala nuevas versiones de FCSender Evolution'
@@ -43,11 +50,14 @@ export function TopBar({
   updaterStatus,
   isDark,
   isSending,
+  isPaused,
   contactsCount,
   queuedCount,
   canStartCampaign,
   onToggleTheme,
   onStartSend,
+  onPauseSend,
+  onResumePausedSend,
   onStopSend,
   onInstallUpdate
 }: TopBarProps) {
@@ -118,14 +128,35 @@ export function TopBar({
             <span>Iniciar Campaña ({contactsCount})</span>
           </button>
         ) : (
-          <button
-            type="button"
-            onClick={onStopSend}
-            className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs tracking-wide shadow-xs transition-all flex items-center gap-2"
-          >
-            <Square className="w-3.5 h-3.5 fill-white" />
-            <span>Detener ({queuedCount} rest.)</span>
-          </button>
+          <div className="flex items-center gap-2">
+            {isPaused ? (
+              <button
+                type="button"
+                onClick={onResumePausedSend}
+                className="px-3.5 py-2 rounded-xl bg-fc-600 hover:bg-fc-700 text-white font-bold text-xs tracking-wide shadow-xs transition-all flex items-center gap-1.5"
+              >
+                <Play className="w-3.5 h-3.5 fill-white" />
+                <span>Reanudar</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onPauseSend}
+                className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs tracking-wide shadow-xs transition-all flex items-center gap-1.5"
+              >
+                <Pause className="w-3.5 h-3.5 fill-white" />
+                <span>Pausar</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onStopSend}
+              className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs tracking-wide shadow-xs transition-all flex items-center gap-2"
+            >
+              <Square className="w-3.5 h-3.5 fill-white" />
+              <span>Detener ({queuedCount} rest.)</span>
+            </button>
+          </div>
         )}
       </div>
     </header>

@@ -102,4 +102,13 @@ export class ImageVariantProcessor {
       mediaType: 'video'
     };
   }
+
+  async generateThumbnailDataUrl(inputBuffer: Buffer, maxWidth = 320): Promise<string> {
+    const thumb = await sharp(inputBuffer)
+      .rotate()
+      .resize({ width: maxWidth, withoutEnlargement: true })
+      .jpeg({ quality: 65, mozjpeg: true })
+      .toBuffer();
+    return `data:image/jpeg;base64,${thumb.toString('base64')}`;
+  }
 }

@@ -6,6 +6,9 @@ const { ipcMain, app, shell, dialog } = electron;
 
 import { BulkSenderService, type SendTask, type BulkSenderConfig } from './bulkSender';
 import { BlacklistManager } from './services/blacklistManager';
+import { CampaignDraftStore, type CampaignDraftPatch } from './services/campaignDraftStore';
+import { CompanionBridgeService } from './services/companionBridgeService';
+import { ImageVariantProcessor } from './services/imageProcessor';
 import { CampaignQueueStore } from './services/queueStore';
 import { SettingsManager, type AppSettings } from './services/settingsManager';
 import { LeadIndexStore } from './services/leadIndexStore';
@@ -13,6 +16,7 @@ import { LeadExtractorService } from './services/leadExtractorService';
 import { EmbeddedEvolutionService, type EvolutionConnectionPayload } from './transport/EmbeddedEvolutionService';
 import { formatRecipientLabel, isLidRecipient, normalizePhoneDigits, stripJidDevice } from '../shared/phoneUtils';
 import type { ExtractedLead, LeadExcelExportResult, LeadExtractionFilter, LeadSyncStatus } from '../shared/leadTypes';
+import type { CampaignDraftState, CampaignMediaMeta, CompanionPairingState } from '../shared/companionProtocol';
 
 export class WhatsAppService {
   private window: BrowserWindow;
@@ -24,6 +28,9 @@ export class WhatsAppService {
   private settingsManager: SettingsManager;
   private leadIndexStore: LeadIndexStore;
   private leadExtractor: LeadExtractorService;
+  private draftStore: CampaignDraftStore;
+  private companionBridge: CompanionBridgeService;
+  private imageProcessor = new ImageVariantProcessor();
   private currentStatus: EvolutionConnectionPayload = {
     status: 'CONNECTING',
     message: 'Iniciando motor Evolution...'
@@ -68,6 +75,52 @@ export class WhatsAppService {
       this.queueStore
     );
 
+    this.draftStore = new CampaignDraftStore(
+      this.storageDir,
+      () => this.isCampaignActive(),
+      (draft) => this.emitDraftUpdated(draft)
+    );
+    this.draftStore.init().catch(console.error);
+
+    this.companionBridge = new CompanionBridgeService({
+      storageDir: this.storageDir,
+      draftStore: this.draftStore,
+      getWhatsAppStatus: () => ({
+        status: this.currentStatus.status,
+        phone: this.currentStatus.phone
+      }),
+      getBulkSnapshot: () => this.bulkSender.getLiveSnapshot(),
+      getLeadSyncStatus: () => this.leadIndexStore.getSyncStatus(),
+      startCampaignFromDraft: () => this.startCampaignFromDraft(),
+      pauseCampaign: () => this.pauseCampaign(),
+      resumeCampaign: () => this.resumeCampaign(),
+      stopCampaign: () => this.stopCampaign(),
+      captureSelfMedia: (sinceMs, waitMs) => this.evolution.captureLatestSelfMedia(sinceMs, waitMs),
+      extractLeads: async (filter) => {
+        if (!this.evolution.isReady()) {
+          return {
+            ok: false,
+            error: 'Conecta tu cuenta de WhatsApp en la PC antes de extraer leads.',
+            leads: [],
+            totalFound: 0,
+            phoneCount: 0,
+            lidOnlyCount: 0,
+            excludedSavedCount: 0,
+            excludedBlacklistedCount: 0
+          };
+        }
+        await this.blacklist.init();
+        return this.leadExtractor.extractLeads(filter);
+      },
+      onPairingStatusChange: (status) => this.emitCompanionStatus(status)
+    });
+
+    this.bulkSender.setObserver({
+      onLiveChange: () => {
+        this.companionBridge.notifyLiveStateChanged();
+      }
+    });
+
     this.initializeIPC();
   }
 
@@ -80,12 +133,82 @@ export class WhatsAppService {
     if (this.window && !this.window.isDestroyed()) {
       this.window.webContents.send('whatsapp-status', payload);
     }
+    this.companionBridge?.notifyLiveStateChanged();
   }
 
   private emitLeadSyncStatus(status: LeadSyncStatus) {
     if (this.window && !this.window.isDestroyed()) {
       this.window.webContents.send('leads-sync-status', status);
     }
+    this.companionBridge?.notifyLiveStateChanged();
+  }
+
+  private emitDraftUpdated(draft: CampaignDraftState) {
+    if (this.window && !this.window.isDestroyed()) {
+      this.window.webContents.send('draft-updated', draft);
+    }
+    this.companionBridge?.notifyDraftChanged(draft);
+  }
+
+  private emitCompanionStatus(status: CompanionPairingState) {
+    if (this.window && !this.window.isDestroyed()) {
+      this.window.webContents.send('companion-status-updated', status);
+    }
+  }
+
+  private async startCampaignFromDraft(): Promise<{ ok: boolean; error?: string }> {
+    if (this.isCampaignActive()) {
+      return { ok: false, error: 'Ya hay una campaña en ejecución o en pausa.' };
+    }
+    if (!this.evolution.isReady()) {
+      return { ok: false, error: 'WhatsApp no está conectado en la PC.' };
+    }
+    const draft = await this.draftStore.init();
+    if (!draft.contacts.length) {
+      return { ok: false, error: 'Agrega al menos un contacto antes de iniciar.' };
+    }
+    if (!draft.messageText.trim() && !draft.media.hasMedia) {
+      return { ok: false, error: 'Escribe un mensaje o adjunta un archivo multimedia.' };
+    }
+
+    this.isStartingCampaign = true;
+    try {
+      const settings = await this.settingsManager.init();
+      const tasks: SendTask[] = draft.contacts.map((c) => ({
+        number: c.phone,
+        text: draft.messageText
+      }));
+      const config: BulkSenderConfig = {
+        minDelay: draft.minDelay,
+        maxDelay: draft.maxDelay,
+        ...(draft.media.hasMedia && draft.media.localPath
+          ? {
+              sharedMediaPath: draft.media.localPath,
+              sharedMediaType: draft.media.mediaType,
+              sharedMediaExt: draft.media.ext
+            }
+          : {})
+      };
+      void this.bulkSender.addTasks(tasks, config, settings);
+      return { ok: true };
+    } finally {
+      this.isStartingCampaign = false;
+    }
+  }
+
+  private pauseCampaign(): { ok: boolean; error?: string } {
+    const ok = this.bulkSender.pause();
+    return ok ? { ok: true } : { ok: false, error: 'No hay una campaña activa para pausar.' };
+  }
+
+  private resumeCampaign(): { ok: boolean; error?: string } {
+    const ok = this.bulkSender.resumeFromPause();
+    return ok ? { ok: true } : { ok: false, error: 'La campaña no está en pausa.' };
+  }
+
+  private stopCampaign(): { ok: boolean; error?: string } {
+    this.bulkSender.stop();
+    return { ok: true };
   }
 
   private async handleIncomingMessage(senderIds: string[], text: string) {
@@ -173,6 +296,8 @@ export class WhatsAppService {
     const listeners = [
       'start-bulk-send',
       'stop-bulk-send',
+      'pause-bulk-send',
+      'resume-paused-send',
       'resume-bulk-send',
       'retry-failed-send',
       'get-whatsapp-status',
@@ -197,7 +322,14 @@ export class WhatsAppService {
       'reports-open-file',
       'leads-get-sync-status',
       'leads-extract',
-      'leads-export-excel'
+      'leads-export-excel',
+      'draft-get',
+      'draft-patch',
+      'draft-migrate',
+      'draft-set-media-from-file',
+      'companion-get-status',
+      'companion-generate-code',
+      'companion-revoke'
     ];
     for (const ch of handlers) {
       ipcMain.removeHandler(ch);
@@ -291,6 +423,73 @@ export class WhatsAppService {
 
     ipcMain.on('stop-bulk-send', () => {
       this.bulkSender.stop();
+    });
+
+    ipcMain.on('pause-bulk-send', () => {
+      this.bulkSender.pause();
+    });
+
+    ipcMain.on('resume-paused-send', () => {
+      this.bulkSender.resumeFromPause();
+    });
+
+    ipcMain.handle('draft-get', async () => {
+      return this.draftStore.init();
+    });
+
+    ipcMain.handle('draft-migrate', async (_event, patch: CampaignDraftPatch) => {
+      return this.draftStore.migrateIfEmpty(patch);
+    });
+
+    ipcMain.handle('draft-patch', async (_event, patch: CampaignDraftPatch) => {
+      return this.draftStore.patchDraft(patch, 'desktop');
+    });
+
+    ipcMain.handle(
+      'draft-set-media-from-file',
+      async (
+        _event,
+        input: { localPath: string; fileName: string; mediaType: 'image' | 'video'; mimeType: string; ext: string } | null
+      ) => {
+        if (!input) {
+          return this.draftStore.clearMedia('desktop');
+        }
+        try {
+          const stat = await fs.stat(input.localPath);
+          let thumbnailDataUrl = '';
+          if (input.mediaType === 'image') {
+            const buf = await fs.readFile(input.localPath);
+            thumbnailDataUrl = await this.imageProcessor.generateThumbnailDataUrl(buf, 320);
+          }
+          const media: CampaignMediaMeta = {
+            hasMedia: true,
+            mediaType: input.mediaType,
+            filename: input.fileName || path.basename(input.localPath),
+            mimeType: input.mimeType || (input.mediaType === 'video' ? 'video/mp4' : 'image/jpeg'),
+            ext: input.ext || (input.mediaType === 'video' ? 'mp4' : 'jpg'),
+            sizeBytes: stat.size,
+            localPath: input.localPath,
+            thumbnailDataUrl,
+            source: 'desktop'
+          };
+          return this.draftStore.setMedia(media, 'desktop');
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : 'No se pudo leer el archivo multimedia.';
+          return { ok: false, reason: msg, draft: this.draftStore.getDraft() };
+        }
+      }
+    );
+
+    ipcMain.handle('companion-get-status', () => {
+      return this.companionBridge.getPairingStatus();
+    });
+
+    ipcMain.handle('companion-generate-code', async () => {
+      return this.companionBridge.generateNewPairingCode();
+    });
+
+    ipcMain.handle('companion-revoke', async () => {
+      return this.companionBridge.revokePairedPhone();
     });
 
     ipcMain.handle('queue-get-summary', async () => {
@@ -430,10 +629,20 @@ export class WhatsAppService {
 
   public start() {
     void this.evolution.start();
+    void this.companionBridge.start();
+  }
+
+  public async handleSystemSuspend() {
+    await this.companionBridge.handleSystemSuspend();
+  }
+
+  public async handleSystemResume() {
+    await this.companionBridge.handleSystemResume();
   }
 
   public async stop() {
     this.bulkSender.dispose();
+    await this.companionBridge.stop();
     await this.evolution.stop();
   }
 }

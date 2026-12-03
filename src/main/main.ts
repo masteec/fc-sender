@@ -5,7 +5,7 @@ import path from 'path';
 import { autoUpdater } from 'electron-updater';
 import { WhatsAppService } from './whatsapp';
 
-const { app, BrowserWindow: BW, ipcMain, Menu, Tray: ElectronTray, nativeImage } = electron;
+const { app, BrowserWindow: BW, ipcMain, Menu, Tray: ElectronTray, nativeImage, powerMonitor } = electron;
 
 interface UpdaterStatusPayload {
   state: 'idle' | 'checking' | 'available' | 'not-available' | 'downloading' | 'downloaded' | 'error' | 'dev-mode';
@@ -219,6 +219,14 @@ function createWindow() {
 app.whenReady().then(() => {
   setupAutoUpdater();
   createWindow();
+
+  powerMonitor.on('suspend', () => {
+    void waService?.handleSystemSuspend();
+  });
+
+  powerMonitor.on('resume', () => {
+    void waService?.handleSystemResume();
+  });
 
   if (app.isPackaged) {
     autoUpdater.checkForUpdatesAndNotify().catch((err: unknown) => {

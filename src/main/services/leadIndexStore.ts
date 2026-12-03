@@ -54,7 +54,7 @@ function isSafeAccountPhone(phone: string): boolean {
   return /^\d{6,20}$/.test(phone);
 }
 
-function normalizeTimestampMs(raw: unknown): number {
+export function normalizeTimestampMs(raw: unknown): number {
   if (raw == null) return 0;
   let num = 0;
   if (typeof raw === 'number') {

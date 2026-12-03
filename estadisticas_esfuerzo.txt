@@ -1,0 +1,18 @@
+﻿b4c4c98 fix(v2.2.3): identificar dispositivo vinculado como FCSender Evolution sin provocar cierre 428
+ 4 files changed, 8 insertions(+), 9 deletions(-)
+1953d8b fix(v2.2.2): usar Browsers.windows('Chrome') para evitar cierre 428 de WhatsApp con syncFullHistory
+ 4 files changed, 8 insertions(+), 5 deletions(-)
+8635a77 fix(v2.2.1): evitar loop de reconexion al actualizar sesiones previas y agregar boton para generar nuevo QR
+ 7 files changed, 303 insertions(+), 71 deletions(-)
+1e5fc26 feat(v2.2.0): extraccion directa de leads desde WhatsApp con indice local, soporte nativo @lid y exportacion Excel
+ 19 files changed, 3146 insertions(+), 160 deletions(-)
+23b5770 fix(packaging): ensure universalify runtime index is bundled for electron-updater
+ 2 files changed, 24 insertions(+), 2 deletions(-)
+7b13bc0 feat(v2.1.2): UI/UX corporativo FC, motor Evolution QR integrado, pills inteligentes, verificacion on-demand y ETA en vivo
+ 50 files changed, 7831 insertions(+), 3298 deletions(-)
+1def251 fix(media): resolve video path using webUtils and temp disk fallback (v2.1.1)
+ 5 files changed, 96 insertions(+), 10 deletions(-)
+2eb14b1 feat(v2.1.0): video support with vector fantasma, sustained typing presence, robust self-report resolver, flexible spintax and space-tolerant phone parser
+ 7 files changed, 771 insertions(+), 132 deletions(-)
+a9147d7 docs: add comprehensive and professional README for v2.0
+ 1 file changed, 117 insertions(+), 60 deletions(-)

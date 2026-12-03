@@ -2,10 +2,42 @@ import fs from 'fs/promises';
 import path from 'path';
 import qrcode from 'qrcode';
 import pino from 'pino';
+import type { WAMessage } from '@whiskeysockets/baileys';
 import { interruptibleSleep } from '../services/delaysEngine';
-import { extractTextFromWAMessage, type HistorySetInput, type HistoryStatusInput, type LeadIndexStore } from '../services/leadIndexStore';
+import { ImageVariantProcessor } from '../services/imageProcessor';
+import {
+  extractTextFromWAMessage,
+  normalizeTimestampMs,
+  unwrapMessageContent,
+  type HistorySetInput,
+  type HistoryStatusInput,
+  type LeadIndexStore
+} from '../services/leadIndexStore';
 import { isLidRecipient, normalizeJidPhoneDigits, stripJidDevice } from '../../shared/phoneUtils';
 import type { ITransportService, RegistrationCheckResult, SendResult } from './ITransportService';
+
+export interface CapturedSelfMedia {
+  buffer: Buffer;
+  mediaType: 'image' | 'video';
+  mimeType: string;
+  ext: string;
+  fileName: string;
+  sizeBytes: number;
+  thumbnailDataUrl: string;
+  messageId: string;
+  capturedAt: number;
+}
+
+interface SelfMediaEntry {
+  msg: WAMessage;
+  receivedAtMs: number;
+  messageId: string;
+  mediaType: 'image' | 'video';
+  mimeType: string;
+  ext: string;
+  sizeBytes?: number;
+  jpegThumbnail?: Uint8Array | null;
+}
 
 export interface EvolutionConnectionPayload {
   status: 'DISCONNECTED' | 'CONNECTING' | 'READY';
@@ -24,10 +56,18 @@ type WASocketType = ReturnType<BaileysModule['default']>;
 
 const FULL_HISTORY_MARKER = '.full_history_paired';
 const MAX_CONSECUTIVE_FAILURES = 4;
+const MAX_SELF_MEDIA_BUFFER = 5;
+const MAX_SELF_MEDIA_DOWNLOAD_BYTES = 25 * 1024 * 1024;
 
 export class EmbeddedEvolutionService implements ITransportService {
   private authDir: string;
   private sock: WASocketType | null = null;
+  private logger = pino({ level: 'silent' });
+  private ownLid: string | null = null;
+  private downloadMediaMessageFn: BaileysModule['downloadMediaMessage'] | null = null;
+  private selfMediaBuffer: SelfMediaEntry[] = [];
+  private selfMediaWaiters: Array<(entry: SelfMediaEntry) => void> = [];
+  private imageProcessor = new ImageVariantProcessor();
   private ready = false;
   private stopped = false;
   private isLoggingOut = false;
@@ -147,7 +187,8 @@ export class EmbeddedEvolutionService implements ITransportService {
       if (this.stopped || this.isLoggingOut || myGen !== this.generation) return;
 
       const makeWASocket = baileys.default || baileys.makeWASocket;
-      const { useMultiFileAuthState, fetchLatestBaileysVersion, DisconnectReason } = baileys;
+      const { useMultiFileAuthState, fetchLatestBaileysVersion, DisconnectReason, downloadMediaMessage } = baileys;
+      this.downloadMediaMessageFn = downloadMediaMessage;
 
       const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
       if (this.stopped || this.isLoggingOut || myGen !== this.generation) return;
@@ -170,14 +211,12 @@ export class EmbeddedEvolutionService implements ITransportService {
 
       if (this.stopped || this.isLoggingOut || myGen !== this.generation) return;
 
-      const logger = pino({ level: 'silent' });
-
       // ['FCSender Evolution', 'Desktop', '2.2.3'] muestra la app identificada como FCSender Evolution
       // en Dispositivos Vinculados y mantiene webSubPlatform=WEB_BROWSER (evitando el cierre 428 de WIN32/DARWIN).
       const sock = makeWASocket({
         ...(version ? { version } : {}),
         auth: state,
-        logger,
+        logger: this.logger,
         printQRInTerminal: false,
         browser: ['FCSender Evolution', 'Desktop', '2.2.3'],
         syncFullHistory: enableFullHistory,
@@ -249,7 +288,8 @@ export class EmbeddedEvolutionService implements ITransportService {
           this.consecutiveFailures = 0;
           const phone = this.getConnectedPhone();
           const name = sock.user?.name || '';
-          const ownLid = (sock.user as { lid?: string } | undefined)?.lid || null;
+          const rawOwnLid = (sock.user as { lid?: string } | undefined)?.lid || null;
+          this.ownLid = rawOwnLid ? stripJidDevice(rawOwnLid).toLowerCase() : null;
           const isLegacySession = !enableFullHistory;
 
           if (enableFullHistory && !hasFullHistoryMarker) {
@@ -259,7 +299,7 @@ export class EmbeddedEvolutionService implements ITransportService {
           this.pendingFreshPairing = false;
 
           if (phone && this.leadIndexStore) {
-            void this.leadIndexStore.attachAccount(phone, isLegacySession, ownLid);
+            void this.leadIndexStore.attachAccount(phone, isLegacySession, this.ownLid);
           }
           this.onStatus({
             status: 'READY',
@@ -271,6 +311,7 @@ export class EmbeddedEvolutionService implements ITransportService {
 
         if (connection === 'close') {
           this.ready = false;
+          this.ownLid = null;
           if (this.isLoggingOut || myGen !== this.generation) return;
 
           const errObj = lastDisconnect?.error as { output?: { statusCode?: number }; message?: string } | undefined;
@@ -366,6 +407,7 @@ export class EmbeddedEvolutionService implements ITransportService {
       sock.ev.on('messages.upsert', ({ messages, type }) => {
         if (this.sock !== sock || myGen !== this.generation) return;
         this.leadIndexStore?.ingestMessagesUpsert(messages);
+        this.recordSelfChatMedia(messages);
 
         if (type !== 'notify' || !this.onIncomingText) return;
         for (const msg of messages) {
@@ -425,6 +467,8 @@ export class EmbeddedEvolutionService implements ITransportService {
       this.consecutiveFailures = 0;
       const wasReady = this.ready;
       this.ready = false;
+      this.ownLid = null;
+      this.selfMediaBuffer = [];
 
       if (this.reconnectTimer) {
         clearTimeout(this.reconnectTimer);
@@ -472,6 +516,8 @@ export class EmbeddedEvolutionService implements ITransportService {
     this.stopped = true;
     this.generation++;
     this.ready = false;
+    this.ownLid = null;
+    this.selfMediaBuffer = [];
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -647,5 +693,184 @@ export class EmbeddedEvolutionService implements ITransportService {
     } catch {
       return false;
     }
+  }
+
+  private isSelfChatJid(rawJid?: string | null): boolean {
+    if (!rawJid) return false;
+    const clean = stripJidDevice(rawJid).toLowerCase();
+    if (!clean) return false;
+    const credsLidRaw = (this.sock?.authState?.creds?.me as { lid?: string } | undefined)?.lid || null;
+    const credsLid = credsLidRaw ? stripJidDevice(credsLidRaw).toLowerCase() : null;
+    const ownDigits = this.getConnectedPhone();
+
+    if (isLidRecipient(clean)) {
+      if (this.ownLid && clean === this.ownLid) return true;
+      if (credsLid && clean === credsLid) return true;
+      if (ownDigits && this.leadIndexStore) {
+        const mappedPhone = this.leadIndexStore.resolveKnownPhoneForLid(clean);
+        if (mappedPhone && mappedPhone === ownDigits) return true;
+      }
+      return false;
+    }
+
+    if (ownDigits) {
+      const digits = normalizeJidPhoneDigits(clean);
+      if (digits && digits === ownDigits) return true;
+    }
+    return false;
+  }
+
+  private recordSelfChatMedia(messages: WAMessage[]) {
+    for (const msg of messages) {
+      if (!msg.key?.fromMe) continue;
+      const remote = msg.key.remoteJid || '';
+      const remoteAlt = (msg.key as { remoteJidAlt?: string }).remoteJidAlt || '';
+      if (!this.isSelfChatJid(remote) && !this.isSelfChatJid(remoteAlt)) continue;
+
+      const content = unwrapMessageContent(msg.message);
+      if (!content) continue;
+
+      const img = content.imageMessage as
+        | { mimetype?: string | null; fileLength?: unknown; jpegThumbnail?: Uint8Array | null }
+        | undefined;
+      const vid = (content.videoMessage || content.ptvMessage) as
+        | { mimetype?: string | null; fileLength?: unknown; jpegThumbnail?: Uint8Array | null }
+        | undefined;
+      const docWrap = (content.documentWithCaptionMessage as { message?: { documentMessage?: Record<string, unknown> } } | undefined)
+        ?.message?.documentMessage;
+      const doc = (content.documentMessage || docWrap) as
+        | { mimetype?: string | null; fileLength?: unknown; jpegThumbnail?: Uint8Array | null }
+        | undefined;
+
+      const docMime = doc?.mimetype || '';
+      const isDocImg = Boolean(doc && docMime.startsWith('image/'));
+      const isDocVid = Boolean(doc && docMime.startsWith('video/'));
+
+      if (!img && !vid && !isDocImg && !isDocVid) continue;
+
+      const mediaObj = vid || img || doc!;
+      const mediaType: 'image' | 'video' = vid || isDocVid ? 'video' : 'image';
+      const mimeType = mediaObj.mimetype || (mediaType === 'video' ? 'video/mp4' : 'image/jpeg');
+      const extFromMime = mimeType.split('/')[1]?.split(';')[0]?.replace(/[^a-z0-9]/gi, '').toLowerCase() || '';
+      const ext = extFromMime === 'jpeg' ? 'jpg' : extFromMime || (mediaType === 'video' ? 'mp4' : 'jpg');
+      const rawLen = mediaObj.fileLength;
+      const sizeBytes =
+        typeof rawLen === 'number'
+          ? rawLen
+          : typeof rawLen === 'object' && rawLen && typeof (rawLen as { toNumber?: () => number }).toNumber === 'function'
+            ? (rawLen as { toNumber: () => number }).toNumber()
+            : undefined;
+      const msgTs = normalizeTimestampMs(msg.messageTimestamp) || Date.now();
+      const messageId = msg.key.id || `self_${Date.now()}`;
+
+      if (this.selfMediaBuffer.some((e) => e.messageId === messageId)) continue;
+
+      const entry: SelfMediaEntry = {
+        msg,
+        receivedAtMs: Math.max(msgTs, Date.now()),
+        messageId,
+        mediaType,
+        mimeType,
+        ext,
+        sizeBytes,
+        jpegThumbnail: mediaObj.jpegThumbnail || null
+      };
+
+      this.selfMediaBuffer.push(entry);
+      if (this.selfMediaBuffer.length > MAX_SELF_MEDIA_BUFFER) {
+        this.selfMediaBuffer.shift();
+      }
+
+      if (this.selfMediaWaiters.length > 0) {
+        const waiters = this.selfMediaWaiters.splice(0, this.selfMediaWaiters.length);
+        for (const resolve of waiters) {
+          resolve(entry);
+        }
+      }
+    }
+  }
+
+  public async captureLatestSelfMedia(_sinceMs: number, waitMs = 12000): Promise<CapturedSelfMedia | null> {
+    if (!this.sock || !this.ready || !this.downloadMediaMessageFn) {
+      throw new Error('WhatsApp no está conectado en la PC.');
+    }
+
+    // Aceptar cualquier multimedia enviado al chat propio en los últimos 10 min (evita desfase horario móvil vs PC)
+    const threshold = Date.now() - 10 * 60 * 1000;
+    let candidate = [...this.selfMediaBuffer]
+      .reverse()
+      .find((entry) => entry.receivedAtMs >= threshold);
+
+    if (!candidate && waitMs > 0) {
+      candidate = await new Promise<SelfMediaEntry | undefined>((resolve) => {
+        const onEntry = (entry: SelfMediaEntry) => {
+          if (entry.receivedAtMs >= threshold) {
+            clearTimeout(timer);
+            resolve(entry);
+          }
+        };
+        const timer = setTimeout(() => {
+          this.selfMediaWaiters = this.selfMediaWaiters.filter((w) => w !== onEntry);
+          resolve(undefined);
+        }, waitMs);
+        this.selfMediaWaiters.push(onEntry);
+      });
+    }
+
+    if (!candidate) {
+      return null;
+    }
+
+    if (candidate.sizeBytes && candidate.sizeBytes > MAX_SELF_MEDIA_DOWNLOAD_BYTES) {
+      throw new Error('El archivo enviado supera el límite de 25 MB.');
+    }
+
+    const stream = await this.downloadMediaMessageFn(
+      candidate.msg,
+      'stream',
+      {},
+      {
+        reuploadRequest: this.sock.updateMediaMessage,
+        logger: this.logger
+      }
+    );
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    for await (const chunk of stream as AsyncIterable<Buffer | Uint8Array>) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > MAX_SELF_MEDIA_DOWNLOAD_BYTES) {
+        throw new Error('El archivo descargado supera el límite de 25 MB.');
+      }
+      chunks.push(buf);
+    }
+
+    const buffer = Buffer.concat(chunks);
+    let thumbnailDataUrl = '';
+    if (candidate.mediaType === 'image') {
+      try {
+        thumbnailDataUrl = await this.imageProcessor.generateThumbnailDataUrl(buffer, 320);
+      } catch {
+        thumbnailDataUrl = '';
+      }
+    } else if (candidate.jpegThumbnail && candidate.jpegThumbnail.length > 0) {
+      const thumbBuf = Buffer.from(candidate.jpegThumbnail);
+      thumbnailDataUrl = `data:image/jpeg;base64,${thumbBuf.toString('base64')}`;
+    }
+
+    const prefix = candidate.mediaType === 'video' ? 'VID' : 'IMG';
+    const fileName = `SELF_${prefix}_${Date.now()}.${candidate.ext}`;
+    return {
+      buffer,
+      mediaType: candidate.mediaType,
+      mimeType: candidate.mimeType,
+      ext: candidate.ext,
+      fileName,
+      sizeBytes: buffer.length,
+      thumbnailDataUrl,
+      messageId: candidate.messageId,
+      capturedAt: Date.now()
+    };
   }
 }

@@ -1,0 +1,58 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "pairings": {
+      "$code": {
+        ".read": "auth != null && data.child('meta/pcUid').val() === auth.uid",
+        ".write": "auth != null && ((!data.exists() && newData.child('meta/pcUid').val() === auth.uid) || (!newData.exists() && data.child('meta/pcUid').val() === auth.uid))",
+        "meta": {
+          ".write": "auth != null && (!data.exists() || data.child('pcUid').val() === auth.uid)"
+        },
+        "claim": {
+          ".write": "auth != null && ((!data.exists() && data.parent().child('meta/pcUid').exists() && now < data.parent().child('meta/expiresAt').val() && newData.child('phoneUid').val() === auth.uid) || (!newData.exists() && data.parent().child('meta/pcUid').val() === auth.uid))"
+        },
+        "ack": {
+          ".read": "auth != null && (data.parent().child('claim/phoneUid').val() === auth.uid || data.parent().child('meta/pcUid').val() === auth.uid)",
+          ".write": "auth != null && data.parent().child('meta/pcUid').val() === auth.uid"
+        }
+      }
+    },
+    "hosts": {
+      "$pcUid": {
+        "meta": {
+          ".read": "auth != null && auth.uid === $pcUid",
+          ".write": "auth != null && auth.uid === $pcUid"
+        },
+        "live": {
+          ".read": "auth != null && (auth.uid === $pcUid || auth.uid === root.child('hosts').child($pcUid).child('meta/pairedPhoneUid').val())",
+          ".write": "auth != null && auth.uid === $pcUid"
+        },
+        "draftMeta": {
+          ".read": "auth != null && (auth.uid === $pcUid || auth.uid === root.child('hosts').child($pcUid).child('meta/pairedPhoneUid').val())",
+          ".write": "auth != null && auth.uid === $pcUid"
+        },
+        "draftContacts": {
+          ".read": "auth != null && (auth.uid === $pcUid || auth.uid === root.child('hosts').child($pcUid).child('meta/pairedPhoneUid').val())",
+          ".write": "auth != null && auth.uid === $pcUid"
+        },
+        "acks": {
+          ".read": "auth != null && (auth.uid === $pcUid || auth.uid === root.child('hosts').child($pcUid).child('meta/pairedPhoneUid').val())",
+          ".write": "auth != null && (auth.uid === $pcUid || (!newData.exists() && auth.uid === root.child('hosts').child($pcUid).child('meta/pairedPhoneUid').val()))"
+        },
+        "commands": {
+          ".read": "auth != null && (auth.uid === $pcUid || auth.uid === root.child('hosts').child($pcUid).child('meta/pairedPhoneUid').val())",
+          "$cmdId": {
+            ".write": "auth != null && (auth.uid === $pcUid || (auth.uid === root.child('hosts').child($pcUid).child('meta/pairedPhoneUid').val() && !data.exists()))",
+            ".validate": "!newData.exists() || (newData.hasChildren(['commandId', 'type', 'createdAt', 'ttlMs']) && (!newData.child('payloadJson').exists() || (newData.child('payloadJson').isString() && newData.child('payloadJson').val().length <= 262144)))"
+          }
+        },
+        "pendingMediaUpload": {
+          ".read": "auth != null && auth.uid === $pcUid",
+          ".write": "auth != null && (auth.uid === $pcUid || auth.uid === root.child('hosts').child($pcUid).child('meta/pairedPhoneUid').val())",
+          ".validate": "!newData.exists() || (newData.child('base64').isString() && newData.child('base64').val().length <= 1750000 && newData.child('fileName').isString())"
+        }
+      }
+    }
+  }
+}

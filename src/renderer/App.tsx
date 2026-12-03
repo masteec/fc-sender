@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { CampaignView } from './components/CampaignView';
 import { LogsView } from './components/LogsView';
 import { BlacklistView } from './components/BlacklistView';
 import { ProtectionView } from './components/ProtectionView';
+import { RemoteLinkView } from './components/RemoteLinkView';
 import { UpdatesView } from './components/UpdatesView';
 import { QrAuthModal } from './components/QrAuthModal';
 import { LeadExtractorModal } from './components/LeadExtractorModal';
@@ -22,6 +23,8 @@ import type {
   BlacklistEntry,
   BulkFinishData,
   BulkUpdateData,
+  CampaignDraftState,
+  CompanionPairingState,
   ContactItem,
   ExtractedLead,
   LeadSyncStatus,
@@ -173,6 +176,18 @@ function App() {
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [confirmState, setConfirmState] = useState<ConfirmActionState>(null);
+  const [companionStatus, setCompanionStatus] = useState<CompanionPairingState>({
+    configured: false,
+    paired: false,
+    pwaUrl: '',
+    bridgeConnected: false
+  });
+  const [isGeneratingCode, setIsGeneratingCode] = useState(false);
+  const [isRevokingPhone, setIsRevokingPhone] = useState(false);
+  const draftHydratedRef = useRef(false);
+  const lastDraftRevRef = useRef(-1);
+  const lastSyncedSnapshotRef = useRef('');
+  const draftPushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const notify = useCallback(
     (title: string, message?: string, type: ToastItem['type'] = 'info') => {
@@ -262,6 +277,50 @@ function App() {
     [notify]
   );
 
+  const applyIncomingDraft = useCallback((draft: CampaignDraftState) => {
+    if (draft.rev <= lastDraftRevRef.current) return;
+    lastDraftRevRef.current = draft.rev;
+    if (draftPushTimerRef.current) {
+      clearTimeout(draftPushTimerRef.current);
+      draftPushTimerRef.current = null;
+    }
+    const nextMessage = draft.messageText || '';
+    const nextContacts = Array.isArray(draft.contacts) ? draft.contacts : [];
+    const nextMinDelay = draft.minDelay || 30;
+    const nextMaxDelay = draft.maxDelay || 120;
+    const nextSpintax =
+      Array.isArray(draft.spintaxTags) && draft.spintaxTags.length > 0 ? draft.spintaxTags : DEFAULT_SPINTAX_TAGS;
+
+    lastSyncedSnapshotRef.current = JSON.stringify({
+      messageText: nextMessage,
+      contacts: nextContacts,
+      minDelay: nextMinDelay,
+      maxDelay: nextMaxDelay,
+      spintaxTags: nextSpintax
+    });
+
+    setMessageText(nextMessage);
+    setContacts(nextContacts);
+    setMinDelay(nextMinDelay);
+    setMaxDelay(nextMaxDelay);
+    if (Array.isArray(draft.spintaxTags) && draft.spintaxTags.length > 0) {
+      setSpintaxTags(draft.spintaxTags);
+    }
+    if (draft.media?.hasMedia) {
+      setMediaPreview(draft.media.thumbnailDataUrl || '');
+      setMediaPath(draft.media.localPath || '');
+      setMediaType(draft.media.mediaType === 'video' ? 'video' : 'image');
+      setMediaExt(draft.media.ext || (draft.media.mediaType === 'video' ? 'mp4' : 'jpg'));
+      setMediaName(draft.media.filename || '');
+    } else {
+      setMediaPreview('');
+      setMediaPath('');
+      setMediaType('image');
+      setMediaExt('jpg');
+      setMediaName('');
+    }
+  }, []);
+
   useEffect(() => {
     localStorage.setItem('ws_theme', isDark ? 'dark' : 'light');
     document.documentElement.classList.toggle('dark', isDark);
@@ -286,6 +345,48 @@ function App() {
 
   useEffect(() => {
     const api = window.electronAPI;
+    if (!api || !draftHydratedRef.current || bulkProgress.isSending) return;
+    const snapshot = JSON.stringify({
+      messageText,
+      contacts,
+      minDelay,
+      maxDelay,
+      spintaxTags
+    });
+    if (snapshot === lastSyncedSnapshotRef.current) return;
+
+    if (draftPushTimerRef.current) {
+      clearTimeout(draftPushTimerRef.current);
+    }
+    draftPushTimerRef.current = setTimeout(() => {
+      draftPushTimerRef.current = null;
+      if (snapshot === lastSyncedSnapshotRef.current) return;
+      lastSyncedSnapshotRef.current = snapshot;
+      void api
+        .patchCampaignDraft({
+          messageText,
+          contacts,
+          minDelay,
+          maxDelay,
+          spintaxTags
+        })
+        .then((res) => {
+          if (res.ok && res.draft) {
+            lastDraftRevRef.current = Math.max(lastDraftRevRef.current, res.draft.rev);
+          }
+        })
+        .catch(() => {});
+    }, 300);
+    return () => {
+      if (draftPushTimerRef.current) {
+        clearTimeout(draftPushTimerRef.current);
+        draftPushTimerRef.current = null;
+      }
+    };
+  }, [messageText, contacts, minDelay, maxDelay, spintaxTags, bulkProgress.isSending]);
+
+  useEffect(() => {
+    const api = window.electronAPI;
     if (!api) return;
 
     api.getWhatsAppStatus();
@@ -293,6 +394,40 @@ function App() {
     api.getAppVersion().then(setAppVersion).catch(() => {});
     api.getUpdaterStatus().then(setUpdaterStatus).catch(() => {});
     api.getLeadSyncStatus().then(setLeadSyncStatus).catch(() => {});
+    api.getCompanionStatus().then(setCompanionStatus).catch(() => {});
+
+    void api
+      .migrateCampaignDraft({
+        messageText: localStorage.getItem('ws_msg') || '',
+        contacts: loadInitialContacts(),
+        minDelay: Number(localStorage.getItem('ws_minD_v2')) || 30,
+        maxDelay: Number(localStorage.getItem('ws_maxD_v2')) || 120,
+        spintaxTags: (() => {
+          try {
+            const saved = localStorage.getItem('ws_spintax_tags');
+            return saved ? (JSON.parse(saved) as SpintaxTag[]) : DEFAULT_SPINTAX_TAGS;
+          } catch {
+            return DEFAULT_SPINTAX_TAGS;
+          }
+        })()
+      })
+      .then((draft) => {
+        draftHydratedRef.current = true;
+        applyIncomingDraft(draft);
+      })
+      .catch(() => {
+        draftHydratedRef.current = true;
+      });
+
+    const unsubDraft = api.onDraftUpdated((draft) => {
+      if (draft.updatedBy === 'mobile' || draft.rev > lastDraftRevRef.current) {
+        applyIncomingDraft(draft);
+      }
+    });
+
+    const unsubCompanion = api.onCompanionStatusUpdated((status) => {
+      setCompanionStatus(status);
+    });
     Promise.all([api.getQueueSummary(), api.getBlacklist()])
       .then(([q, bl]) => {
         setQueueSummary(q);
@@ -407,8 +542,10 @@ function App() {
       unsubDelay();
       unsubLog();
       unsubFinish();
+      unsubDraft();
+      unsubCompanion();
     };
-  }, [appendLog, notify, refreshQueueAndBlacklist]);
+  }, [appendLog, applyIncomingDraft, notify, refreshQueueAndBlacklist]);
 
   const handleAddContacts = useCallback(
     (incoming: ContactItem[], options?: { skipVerification?: boolean; silentDuplicateToast?: boolean }) => {
@@ -661,16 +798,53 @@ function App() {
       restMinutes: settings.safety.restMinutes,
       minDelay,
       maxDelay,
-      sharedImageDataUrl: mediaType === 'image' && mediaPreview.startsWith('data:') ? mediaPreview : undefined,
+      sharedImageDataUrl:
+        !mediaPath && mediaType === 'image' && mediaPreview.startsWith('data:') ? mediaPreview : undefined,
       sharedMediaPath: mediaPath || undefined,
-      sharedMediaType: mediaPreview ? mediaType : undefined,
-      sharedMediaExt: mediaPreview ? mediaExt : undefined
+      sharedMediaType: mediaPath || mediaPreview ? mediaType : undefined,
+      sharedMediaExt: mediaPath || mediaPreview ? mediaExt : undefined
     });
+  };
+
+  const handlePauseSend = () => {
+    window.electronAPI.pauseBulkSend();
+  };
+
+  const handleResumePausedSend = () => {
+    window.electronAPI.resumePausedSend();
   };
 
   const handleStopSend = () => {
     window.electronAPI.stopBulkSend();
     notify('Deteniendo campaña...', 'Cancelando esperas y solicitudes activas de forma segura.', 'info');
+  };
+
+  const handleGenerateCompanionCode = async () => {
+    if (!window.electronAPI) return;
+    setIsGeneratingCode(true);
+    try {
+      const res = await window.electronAPI.generateCompanionCode();
+      setCompanionStatus(res.status);
+      if (!res.ok) {
+        notify('Vinculación remota', res.error || 'No se pudo generar el código.', 'error');
+      } else {
+        notify('Código generado', 'Ingresa el código o escanea el QR desde tu celular (válido 3 min).', 'success');
+      }
+    } finally {
+      setIsGeneratingCode(false);
+    }
+  };
+
+  const handleRevokeCompanionPhone = async () => {
+    if (!window.electronAPI) return;
+    setIsRevokingPhone(true);
+    try {
+      const res = await window.electronAPI.revokeCompanionPhone();
+      setCompanionStatus(res.status);
+      notify('Celular desvinculado', 'El acceso remoto fue revocado inmediatamente.', 'info');
+    } finally {
+      setIsRevokingPhone(false);
+    }
   };
 
   const ensureConnectedForQueueAction = (): boolean => {
@@ -785,6 +959,7 @@ function App() {
         blacklistCount={blacklistEntries.length}
         queuedPendingCount={queueSummary.pending}
         isSending={bulkProgress.isSending}
+        isRemotePaired={Boolean(companionStatus.pairedPhoneUid)}
         onOpenQrModal={() => setQrModalDismissed(false)}
         onLogoutWhatsApp={() =>
           setConfirmState({
@@ -803,11 +978,14 @@ function App() {
           updaterStatus={updaterStatus}
           isDark={isDark}
           isSending={bulkProgress.isSending}
+          isPaused={bulkProgress.isPaused}
           contactsCount={contacts.length}
           queuedCount={bulkProgress.queued}
-          canStartCampaign={contacts.length > 0 && messageText.trim().length > 0}
+          canStartCampaign={contacts.length > 0 && (messageText.trim().length > 0 || Boolean(mediaPath || mediaPreview))}
           onToggleTheme={() => setIsDark((d) => !d)}
           onStartSend={handleStartSend}
+          onPauseSend={handlePauseSend}
+          onResumePausedSend={handleResumePausedSend}
           onStopSend={handleStopSend}
           onInstallUpdate={handleInstallUpdate}
         />
@@ -840,6 +1018,22 @@ function App() {
                   setMediaType(type);
                   setMediaExt(ext);
                   setMediaName(name);
+                  if (path && window.electronAPI) {
+                    void window.electronAPI
+                      .setDraftMediaFromFile({
+                        localPath: path,
+                        fileName: name,
+                        mediaType: type,
+                        mimeType: type === 'video' ? `video/${ext || 'mp4'}` : `image/${ext === 'jpg' ? 'jpeg' : ext || 'jpeg'}`,
+                        ext: ext || (type === 'video' ? 'mp4' : 'jpg')
+                      })
+                      .then((res) => {
+                        if (res.ok && res.draft) {
+                          lastDraftRevRef.current = Math.max(lastDraftRevRef.current, res.draft.rev);
+                        }
+                      })
+                      .catch(() => {});
+                  }
                 }}
                 onClearMedia={() => {
                   if (mediaPreview.startsWith('blob:')) URL.revokeObjectURL(mediaPreview);
@@ -848,6 +1042,16 @@ function App() {
                   setMediaType('image');
                   setMediaExt('jpg');
                   setMediaName('');
+                  if (window.electronAPI) {
+                    void window.electronAPI
+                      .setDraftMediaFromFile(null)
+                      .then((res) => {
+                        if (res.ok && res.draft) {
+                          lastDraftRevRef.current = Math.max(lastDraftRevRef.current, res.draft.rev);
+                        }
+                      })
+                      .catch(() => {});
+                  }
                 }}
                 minDelay={minDelay}
                 maxDelay={maxDelay}
@@ -922,6 +1126,19 @@ function App() {
                 key={`protection-${settingsRevision}`}
                 settings={settings}
                 onSaveSafety={handleSaveSafety}
+                isDark={isDark}
+              />
+            )}
+
+            {activeTab === 'remote' && (
+              <RemoteLinkView
+                status={companionStatus}
+                onGenerateCode={handleGenerateCompanionCode}
+                onRevokePhone={handleRevokeCompanionPhone}
+                isGenerating={isGeneratingCode}
+                isRevoking={isRevokingPhone}
+                onOpenExternal={(url) => window.electronAPI?.openExternal(url)}
+                onNotify={notify}
                 isDark={isDark}
               />
             )}

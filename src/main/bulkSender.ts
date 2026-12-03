@@ -39,6 +39,24 @@ export interface BulkSenderConfig {
   storageDir?: string;
 }
 
+export interface BulkLiveSnapshot {
+  isSending: boolean;
+  isPaused: boolean;
+  processed: number;
+  total: number;
+  successCount: number;
+  errorCount: number;
+  skippedCount: number;
+  etaSeconds: number;
+  currentDelayReason?: string;
+  currentDelayEndsAt?: number;
+  lastLog?: { msg: string; type: 'info' | 'success' | 'error' | 'warn'; ts: number };
+}
+
+export interface BulkSenderObserver {
+  onLiveChange?: (snapshot: BulkLiveSnapshot) => void;
+}
+
 export class BulkSenderService {
   private window: BrowserWindow;
   private transport: ITransportService;
@@ -46,7 +64,23 @@ export class BulkSenderService {
   private store: CampaignQueueStore;
   private isSending = false;
   private isInitializing = false;
+  private isPaused = false;
+  private pauseGate: Promise<void> | null = null;
+  private resolvePauseGate: (() => void) | null = null;
+  private pausedStartedAt = 0;
+  private pausedDurationMs = 0;
   private abortController: AbortController | null = null;
+  private observer: BulkSenderObserver | null = null;
+  private liveSnapshot: BulkLiveSnapshot = {
+    isSending: false,
+    isPaused: false,
+    processed: 0,
+    total: 0,
+    successCount: 0,
+    errorCount: 0,
+    skippedCount: 0,
+    etaSeconds: 0
+  };
   private config: BulkSenderConfig = {
     batchSize: 25,
     restMinutes: 5,
@@ -83,7 +117,99 @@ export class BulkSenderService {
   }
 
   public isActive(): boolean {
-    return this.isSending || this.isInitializing;
+    return this.isSending || this.isInitializing || this.isPaused;
+  }
+
+  public isPausedState(): boolean {
+    return this.isPaused;
+  }
+
+  public setObserver(observer: BulkSenderObserver | null) {
+    this.observer = observer;
+  }
+
+  public getLiveSnapshot(): BulkLiveSnapshot {
+    return {
+      ...this.liveSnapshot,
+      ...(this.liveSnapshot.lastLog ? { lastLog: { ...this.liveSnapshot.lastLog } } : {})
+    };
+  }
+
+  private notifyObserver() {
+    this.observer?.onLiveChange?.(this.getLiveSnapshot());
+  }
+
+  public pause(): boolean {
+    if (!this.isSending || this.isPaused) return false;
+    this.isPaused = true;
+    this.pausedStartedAt = Date.now();
+    this.pauseGate = new Promise<void>((resolve) => {
+      this.resolvePauseGate = resolve;
+    });
+    this.liveSnapshot = {
+      ...this.liveSnapshot,
+      isSending: true,
+      isPaused: true,
+      currentDelayReason: 'Campaña en pausa',
+      currentDelayEndsAt: undefined
+    };
+    this.emitToWindow('bulk-update', {
+      queued: Math.max(0, this.liveSnapshot.total - this.liveSnapshot.processed),
+      total: this.liveSnapshot.total,
+      processed: this.liveSnapshot.processed,
+      successCount: this.liveSnapshot.successCount,
+      errorCount: this.liveSnapshot.errorCount,
+      skippedCount: this.liveSnapshot.skippedCount,
+      isSending: true,
+      isPaused: true,
+      etaSeconds: this.liveSnapshot.etaSeconds
+    });
+    this.logToWindow('Campaña pausada. Reanuda cuando desees continuar.', 'warn');
+    this.notifyObserver();
+    return true;
+  }
+
+  public resumeFromPause(): boolean {
+    if (!this.isPaused) return false;
+    if (this.pausedStartedAt > 0) {
+      this.pausedDurationMs += Math.max(0, Date.now() - this.pausedStartedAt);
+      this.pausedStartedAt = 0;
+    }
+    this.isPaused = false;
+    const resolver = this.resolvePauseGate;
+    this.resolvePauseGate = null;
+    this.pauseGate = null;
+    resolver?.();
+
+    this.liveSnapshot = {
+      ...this.liveSnapshot,
+      isPaused: false,
+      currentDelayReason: undefined
+    };
+    this.emitToWindow('bulk-update', {
+      queued: Math.max(0, this.liveSnapshot.total - this.liveSnapshot.processed),
+      total: this.liveSnapshot.total,
+      processed: this.liveSnapshot.processed,
+      successCount: this.liveSnapshot.successCount,
+      errorCount: this.liveSnapshot.errorCount,
+      skippedCount: this.liveSnapshot.skippedCount,
+      isSending: this.isSending,
+      isPaused: false,
+      etaSeconds: this.liveSnapshot.etaSeconds
+    });
+    this.logToWindow('Campaña reanudada.', 'info');
+    this.notifyObserver();
+    return true;
+  }
+
+  private async waitIfPaused(signal: AbortSignal): Promise<boolean> {
+    while (this.isPaused && this.pauseGate) {
+      if (signal.aborted || this.shutdownHandler.shouldStop()) {
+        return false;
+      }
+      await this.pauseGate;
+    }
+    return !signal.aborted && !this.shutdownHandler.shouldStop();
   }
 
   public dispose() {
@@ -161,7 +287,7 @@ export class BulkSenderService {
     try {
       this.mergeSafetyIntoConfig(appSettings, config);
 
-      const userDataDir = appElectron.app ? appElectron.app.getPath('userData') : process.cwd();
+      const userDataDir = appElectron?.app ? appElectron.app.getPath('userData') : process.cwd();
       const storageDir = this.config.storageDir || path.join(userDataDir, 'sender_storage');
 
       await this.store.init();
@@ -216,7 +342,7 @@ export class BulkSenderService {
     this.isInitializing = true;
     try {
       this.mergeSafetyIntoConfig(appSettings, config);
-      const userDataDir = appElectron.app ? appElectron.app.getPath('userData') : process.cwd();
+      const userDataDir = appElectron?.app ? appElectron.app.getPath('userData') : process.cwd();
       const storageDir = this.config.storageDir || path.join(userDataDir, 'sender_storage');
 
       await this.store.init();
@@ -250,6 +376,17 @@ export class BulkSenderService {
   }
 
   public stop() {
+    if (this.isPaused) {
+      if (this.pausedStartedAt > 0) {
+        this.pausedDurationMs += Math.max(0, Date.now() - this.pausedStartedAt);
+        this.pausedStartedAt = 0;
+      }
+      this.isPaused = false;
+      const resolver = this.resolvePauseGate as (() => void) | null;
+      this.resolvePauseGate = null;
+      this.pauseGate = null;
+      if (resolver) resolver();
+    }
     if (this.abortController && !this.abortController.signal.aborted) {
       this.abortController.abort();
     }
@@ -262,7 +399,12 @@ export class BulkSenderService {
   }
 
   private logToWindow(msg: string, type: 'info' | 'success' | 'error' | 'warn' = 'info') {
+    this.liveSnapshot = {
+      ...this.liveSnapshot,
+      lastLog: { msg, type, ts: Date.now() }
+    };
     this.emitToWindow('bulk-log', { msg, type });
+    this.notifyObserver();
   }
 
   private buildFullMessage(baseText: string): string {
@@ -316,12 +458,20 @@ export class BulkSenderService {
   }
 
   private emitDelayWithEta(delayMs: number, reason: string, etaSeconds: number) {
+    const now = Date.now();
+    this.liveSnapshot = {
+      ...this.liveSnapshot,
+      etaSeconds,
+      currentDelayReason: reason,
+      currentDelayEndsAt: now + Math.max(0, delayMs)
+    };
     this.emitToWindow('bulk-delay', {
       delay: delayMs,
       reason,
       etaSeconds,
-      startedAtMs: Date.now()
+      startedAtMs: now
     });
+    this.notifyObserver();
   }
 
   private isSystemicError(result: SendResult): boolean {
@@ -354,9 +504,23 @@ export class BulkSenderService {
     campaignMedia: SavedCampaignMedia | null
   ) {
     this.isSending = true;
+    this.isPaused = false;
+    this.pausedStartedAt = 0;
+    this.pausedDurationMs = 0;
+    this.pauseGate = null;
+    this.resolvePauseGate = null;
     this.abortController = new AbortController();
     const signal = this.abortController.signal;
     this.delaysEngine.reset();
+
+    let powerBlockerId: number | null = null;
+    try {
+      if (appElectron?.powerSaveBlocker) {
+        powerBlockerId = appElectron.powerSaveBlocker.start('prevent-app-suspension');
+      }
+    } catch {
+      powerBlockerId = null;
+    }
 
     let messagesSentInBatch = 0;
     let successCount = 0;
@@ -374,11 +538,24 @@ export class BulkSenderService {
     const hasMedia = Boolean(campaignMedia);
     const sampleTextLength = (records[0]?.text || '').length;
 
+    this.liveSnapshot = {
+      isSending: true,
+      isPaused: false,
+      processed: 0,
+      total,
+      successCount: 0,
+      errorCount: 0,
+      skippedCount: 0,
+      etaSeconds: 0,
+      lastLog: this.liveSnapshot.lastLog
+    };
+    this.notifyObserver();
     this.logToWindow(`Iniciando envío para ${total} contacto(s)...`, 'info');
 
     try {
       for (let index = 0; index < total; index++) {
-        if (signal.aborted || this.shutdownHandler.shouldStop()) {
+        const canContinue = await this.waitIfPaused(signal);
+        if (!canContinue || signal.aborted || this.shutdownHandler.shouldStop()) {
           stoppedByUser = true;
           this.logToWindow('Proceso detenido por el usuario.', 'warn');
           break;
@@ -402,6 +579,17 @@ export class BulkSenderService {
           hasMedia
         });
 
+        this.liveSnapshot = {
+          ...this.liveSnapshot,
+          isSending: true,
+          isPaused: this.isPaused,
+          processed: index,
+          total,
+          successCount,
+          errorCount,
+          skippedCount,
+          etaSeconds: initialEta
+        };
         this.emitToWindow('bulk-update', {
           queued: remainingCount,
           total,
@@ -410,8 +598,10 @@ export class BulkSenderService {
           errorCount,
           skippedCount,
           isSending: true,
+          isPaused: this.isPaused,
           etaSeconds: initialEta
         });
+        this.notifyObserver();
 
         // 1. Verificación de Blacklist / Opt-Out
         if (this.blacklist.isBlacklisted(task.phone)) {
@@ -554,6 +744,11 @@ export class BulkSenderService {
           }
 
           // 8. Envío con simulación humana de escritura y countdown en vivo
+          const stillActiveBeforeSend = await this.waitIfPaused(signal);
+          if (!stillActiveBeforeSend) {
+            stoppedByUser = true;
+            break;
+          }
           const estSendMs = Math.round(typingSec * 1000) + (processedMedia ? 1500 : 400);
           const sendEta = this.estimateRemainingSeconds({
             currentStepMs: estSendMs,
@@ -702,10 +897,28 @@ export class BulkSenderService {
         }
       }
     } finally {
+      if (powerBlockerId !== null) {
+        try {
+          if (appElectron?.powerSaveBlocker?.isStarted(powerBlockerId)) {
+            appElectron.powerSaveBlocker.stop(powerBlockerId);
+          }
+        } catch {
+          // ignore powerSaveBlocker stop error
+        }
+      }
+      if (this.isPaused && this.pausedStartedAt > 0) {
+        this.pausedDurationMs += Math.max(0, Date.now() - this.pausedStartedAt);
+        this.pausedStartedAt = 0;
+      }
+      this.isPaused = false;
+      const resolver = this.resolvePauseGate as (() => void) | null;
+      this.resolvePauseGate = null;
+      this.pauseGate = null;
+      if (resolver) resolver();
       this.isSending = false;
       this.abortController = null;
       const finishedAt = new Date();
-      const elapsedMs = finishedAt.getTime() - startTime;
+      const elapsedMs = Math.max(0, finishedAt.getTime() - startTime - this.pausedDurationMs);
       const elapsedMinutes = Math.floor(elapsedMs / 60000);
       const elapsedSeconds = Math.floor((elapsedMs % 60000) / 1000);
       const timeStr = elapsedMinutes > 0 ? `${elapsedMinutes}m ${elapsedSeconds}s` : `${elapsedSeconds}s`;
@@ -734,6 +947,19 @@ export class BulkSenderService {
         await this.sendMandatorySelfReport(successCount, errorCount, skippedCount, timeStr);
       }
 
+      this.liveSnapshot = {
+        ...this.liveSnapshot,
+        isSending: false,
+        isPaused: false,
+        processed: successCount + errorCount + skippedCount,
+        total,
+        successCount,
+        errorCount,
+        skippedCount,
+        etaSeconds: 0,
+        currentDelayReason: undefined,
+        currentDelayEndsAt: undefined
+      };
       this.emitToWindow('bulk-update', {
         queued: 0,
         total,
@@ -742,8 +968,10 @@ export class BulkSenderService {
         errorCount,
         skippedCount,
         isSending: false,
+        isPaused: false,
         etaSeconds: 0
       });
+      this.notifyObserver();
       this.logToWindow(
         `Ronda finalizada (${timeStr}) · Exitosos: ${successCount} · Fallidos: ${errorCount} · Omitidos: ${skippedCount}`,
         errorCount > 0 || circuitBreakerTripped ? 'warn' : 'success'

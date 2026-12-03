@@ -30,9 +30,22 @@ contextBridge.exposeInMainWorld('electronAPI', {
   startBulkSend: (tasks: unknown[], config: unknown) => ipcRenderer.send('start-bulk-send', tasks, config),
   resumeBulkSend: (config: unknown) => ipcRenderer.send('resume-bulk-send', config),
   retryFailedSend: (config: unknown) => ipcRenderer.send('retry-failed-send', config),
+  pauseBulkSend: () => ipcRenderer.send('pause-bulk-send'),
+  resumePausedSend: () => ipcRenderer.send('resume-paused-send'),
   stopBulkSend: () => ipcRenderer.send('stop-bulk-send'),
   getQueueSummary: () => ipcRenderer.invoke('queue-get-summary'),
   clearQueue: () => ipcRenderer.invoke('queue-clear'),
+
+  getCampaignDraft: () => ipcRenderer.invoke('draft-get'),
+  migrateCampaignDraft: (patch: unknown) => ipcRenderer.invoke('draft-migrate', patch),
+  patchCampaignDraft: (patch: unknown) => ipcRenderer.invoke('draft-patch', patch),
+  setDraftMediaFromFile: (input: unknown) => ipcRenderer.invoke('draft-set-media-from-file', input),
+  onDraftUpdated: (cb: Listener<unknown>) => subscribe('draft-updated', cb),
+
+  getCompanionStatus: () => ipcRenderer.invoke('companion-get-status'),
+  generateCompanionCode: () => ipcRenderer.invoke('companion-generate-code'),
+  revokeCompanionPhone: () => ipcRenderer.invoke('companion-revoke'),
+  onCompanionStatusUpdated: (cb: Listener<unknown>) => subscribe('companion-status-updated', cb),
 
   getBlacklist: () => ipcRenderer.invoke('blacklist-get-all'),
   addToBlacklist: (phone: string, reason?: string) => ipcRenderer.invoke('blacklist-add', phone, reason),

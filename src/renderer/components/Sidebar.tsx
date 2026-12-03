@@ -5,7 +5,8 @@ import {
   LogOut,
   QrCode,
   Send,
-  ShieldCheck
+  ShieldCheck,
+  Smartphone
 } from 'lucide-react';
 import fcLogo from '../assets/fc-logo.png';
 import type { NavTab, WhatsAppStatus } from '../types';
@@ -18,6 +19,7 @@ interface SidebarProps {
   blacklistCount: number;
   queuedPendingCount: number;
   isSending: boolean;
+  isRemotePaired?: boolean;
   onOpenQrModal: () => void;
   onLogoutWhatsApp: () => void;
   isDark: boolean;
@@ -28,6 +30,7 @@ const NAV_ITEMS: { id: NavTab; label: string; description: string; icon: typeof 
   { id: 'logs', label: 'Registros y Cola', description: 'Consola y reportes', icon: Activity },
   { id: 'blacklist', label: 'Exclusiones', description: 'Lista Opt-Out', icon: Ban },
   { id: 'protection', label: 'Protección', description: 'Escudos anti-spam', icon: ShieldCheck },
+  { id: 'remote', label: 'Vinculación remota', description: 'Control desde celular', icon: Smartphone },
   { id: 'updates', label: 'Actualizaciones', description: 'Versiones y OTA', icon: Download }
 ];
 
@@ -39,6 +42,7 @@ export function Sidebar({
   blacklistCount,
   queuedPendingCount,
   isSending,
+  isRemotePaired,
   onOpenQrModal,
   onLogoutWhatsApp,
   isDark
@@ -101,6 +105,7 @@ export function Sidebar({
             let badge: string | null = null;
             if (item.id === 'blacklist' && blacklistCount > 0) badge = String(blacklistCount);
             if (item.id === 'logs' && queuedPendingCount > 0) badge = String(queuedPendingCount);
+            const showRemoteDot = item.id === 'remote' && Boolean(isRemotePaired);
 
             return (
               <button
@@ -160,6 +165,9 @@ export function Sidebar({
                   >
                     {badge}
                   </span>
+                )}
+                {showRemoteDot && (
+                  <span className="w-2 h-2 rounded-full bg-fc-500 shrink-0" title="Celular vinculado" />
                 )}
               </button>
             );

@@ -1,0 +1,11 @@
+﻿2026-12-01 | b4c4c98 | fix(v2.2.3): identificar dispositivo vinculado como FCSender Evolution sin provocar cierre 428
+2026-12-01 | 1953d8b | fix(v2.2.2): usar Browsers.windows('Chrome') para evitar cierre 428 de WhatsApp con syncFullHistory
+2026-12-01 | 8635a77 | fix(v2.2.1): evitar loop de reconexion al actualizar sesiones previas y agregar boton para generar nuevo QR
+2026-12-01 | 1e5fc26 | feat(v2.2.0): extraccion directa de leads desde WhatsApp con indice local, soporte nativo @lid y exportacion Excel
+2026-11-16 | 23b5770 | fix(packaging): ensure universalify runtime index is bundled for electron-updater
+2026-11-16 | 7b13bc0 | feat(v2.1.2): UI/UX corporativo FC, motor Evolution QR integrado, pills inteligentes, verificacion on-demand y ETA en vivo
+2026-10-15 | 1def251 | fix(media): resolve video path using webUtils and temp disk fallback (v2.1.1)
+2026-10-15 | 2eb14b1 | feat(v2.1.0): video support with vector fantasma, sustained typing presence, robust self-report resolver, flexible spintax and space-tolerant phone parser
+2026-08-21 | a9147d7 | docs: add comprehensive and professional README for v2.0
+2026-08-21 | 5a97c29 | feat(v2.0.0): migrate from puppeteer to evolution baileys engine, add opt-out blacklist and number validation
+2026-04-23 | 238211f | Primer commit (sin binarios pesados)

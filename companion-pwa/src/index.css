@@ -1,0 +1,31 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-fc-50: #edfff4;
+  --color-fc-100: #d5ffe7;
+  --color-fc-200: #aeffd0;
+  --color-fc-300: #70ffad;
+  --color-fc-400: #2bf982;
+  --color-fc-500: #00e260;
+  --color-fc-600: #00c553;
+  --color-fc-700: #009440;
+  --color-fc-800: #077436;
+  --color-fc-900: #085f2e;
+}
+
+html,
+body,
+#root {
+  height: 100dvh;
+  max-width: 100vw;
+  overflow-x: hidden;
+  overscroll-behavior-x: none;
+  touch-action: pan-y;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}

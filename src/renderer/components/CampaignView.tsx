@@ -976,18 +976,25 @@ export function CampaignView({
                   }`}
                 >
                   {mediaPreview && (
-                    mediaType === 'video' ? (
+                    mediaType === 'video' && !mediaPreview.startsWith('data:image/') ? (
                       <video
                         src={mediaPreview}
                         controls
                         className="w-full max-h-28 rounded-lg bg-black"
                       />
                     ) : (
-                      <img
-                        src={mediaPreview}
-                        alt="Vista previa adjunto"
-                        className="w-full max-h-28 object-cover rounded-lg"
-                      />
+                      <div className="relative">
+                        <img
+                          src={mediaPreview}
+                          alt="Vista previa adjunto"
+                          className="w-full max-h-28 object-cover rounded-lg"
+                        />
+                        {mediaType === 'video' && (
+                          <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/75 text-white text-[10px] font-bold">
+                            VIDEO
+                          </span>
+                        )}
+                      </div>
                     )
                   )}
                   <p className="whitespace-pre-wrap break-words leading-relaxed text-[11.5px]">
@@ -1034,18 +1041,25 @@ export function CampaignView({
 
           {mediaPreview ? (
             <div className={`rounded-xl border p-3 flex items-center gap-4 ${subSurfaceClass}`}>
-              {mediaType === 'video' ? (
+              {mediaType === 'video' && !mediaPreview.startsWith('data:image/') ? (
                 <video
                   src={mediaPreview}
                   controls
                   className="w-24 h-20 object-cover rounded-lg border border-black/10 bg-black shrink-0"
                 />
               ) : (
-                <img
-                  src={mediaPreview}
-                  alt="Adjunto de campaña"
-                  className="w-20 h-20 object-cover rounded-lg border border-black/10 shrink-0"
-                />
+                <div className="relative shrink-0">
+                  <img
+                    src={mediaPreview}
+                    alt="Adjunto de campaña"
+                    className="w-20 h-20 object-cover rounded-lg border border-black/10"
+                  />
+                  {mediaType === 'video' && (
+                    <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-black/75 text-white text-[9px] font-bold">
+                      VIDEO
+                    </span>
+                  )}
+                </div>
               )}
               <div className="min-w-0 flex-1 space-y-1">
                 <p className="text-xs font-bold truncate">
