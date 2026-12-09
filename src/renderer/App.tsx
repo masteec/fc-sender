@@ -188,6 +188,8 @@ function App() {
   const lastDraftRevRef = useRef(-1);
   const lastSyncedSnapshotRef = useRef('');
   const draftPushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const localVideoBlobRef = useRef<{ localPath: string; blobUrl: string } | null>(null);
+  const mediaSyncSeqRef = useRef(0);
 
   const notify = useCallback(
     (title: string, message?: string, type: ToastItem['type'] = 'info') => {
@@ -277,9 +279,9 @@ function App() {
     [notify]
   );
 
-  const applyIncomingDraft = useCallback((draft: CampaignDraftState) => {
-    if (draft.rev <= lastDraftRevRef.current) return;
-    lastDraftRevRef.current = draft.rev;
+  const applyIncomingDraft = useCallback((draft: CampaignDraftState, force = false) => {
+    if (!force && draft.rev <= lastDraftRevRef.current) return;
+    lastDraftRevRef.current = Math.max(lastDraftRevRef.current, draft.rev);
     if (draftPushTimerRef.current) {
       clearTimeout(draftPushTimerRef.current);
       draftPushTimerRef.current = null;
@@ -307,18 +309,42 @@ function App() {
       setSpintaxTags(draft.spintaxTags);
     }
     if (draft.media?.hasMedia) {
-      setMediaPreview(draft.media.thumbnailDataUrl || '');
+      const preservedBlob =
+        localVideoBlobRef.current &&
+        draft.media.localPath &&
+        localVideoBlobRef.current.localPath === draft.media.localPath
+          ? localVideoBlobRef.current.blobUrl
+          : '';
+      if (!preservedBlob && localVideoBlobRef.current) {
+        URL.revokeObjectURL(localVideoBlobRef.current.blobUrl);
+        localVideoBlobRef.current = null;
+      }
+      const resolvedPreview = preservedBlob || draft.media.thumbnailDataUrl || '';
+      setMediaPreview(resolvedPreview);
       setMediaPath(draft.media.localPath || '');
       setMediaType(draft.media.mediaType === 'video' ? 'video' : 'image');
       setMediaExt(draft.media.ext || (draft.media.mediaType === 'video' ? 'mp4' : 'jpg'));
       setMediaName(draft.media.filename || '');
     } else {
+      if (localVideoBlobRef.current) {
+        URL.revokeObjectURL(localVideoBlobRef.current.blobUrl);
+        localVideoBlobRef.current = null;
+      }
       setMediaPreview('');
       setMediaPath('');
       setMediaType('image');
       setMediaExt('jpg');
       setMediaName('');
     }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (localVideoBlobRef.current) {
+        URL.revokeObjectURL(localVideoBlobRef.current.blobUrl);
+        localVideoBlobRef.current = null;
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -335,7 +361,7 @@ function App() {
       localStorage.setItem('ws_spintax_tags', JSON.stringify(spintaxTags));
       if (mediaPreview && mediaType === 'image' && mediaPreview.startsWith('data:')) {
         localStorage.setItem('ws_imgPrev', mediaPreview);
-      } else if (!mediaPreview) {
+      } else {
         localStorage.removeItem('ws_imgPrev');
       }
     } catch {
@@ -420,7 +446,7 @@ function App() {
       });
 
     const unsubDraft = api.onDraftUpdated((draft) => {
-      if (draft.updatedBy === 'mobile' || draft.rev > lastDraftRevRef.current) {
+      if (draft.updatedBy === 'mobile') {
         applyIncomingDraft(draft);
       }
     });
@@ -777,8 +803,8 @@ function App() {
       notify('Audiencia vacía', 'Carga o ingresa al menos un contacto antes de iniciar.', 'warn');
       return;
     }
-    if (!messageText.trim()) {
-      notify('Mensaje vacío', 'Redacta el contenido del mensaje antes de iniciar.', 'warn');
+    if (!messageText.trim() && !mediaPath && !mediaPreview) {
+      notify('Mensaje vacío', 'Redacta el contenido del mensaje o adjunta multimedia antes de iniciar.', 'warn');
       return;
     }
     if (waStatus.status !== 'READY') {
@@ -1011,46 +1037,134 @@ function App() {
                 mediaPreview={mediaPreview}
                 mediaType={mediaType}
                 mediaName={mediaName}
-                onSetMedia={({ preview, path, type, ext, name }) => {
-                  if (mediaPreview.startsWith('blob:')) URL.revokeObjectURL(mediaPreview);
+                hasMedia={Boolean(mediaPath || mediaPreview)}
+                onSetMedia={({ preview, path, type, ext, name, thumbnailDataUrl }) => {
+                  const seq = ++mediaSyncSeqRef.current;
+                  const prevBlob = localVideoBlobRef.current;
+                  if (type === 'video' && preview.startsWith('blob:') && path) {
+                    localVideoBlobRef.current = { localPath: path, blobUrl: preview };
+                  } else {
+                    localVideoBlobRef.current = null;
+                  }
                   setMediaPreview(preview);
                   setMediaPath(path);
                   setMediaType(type);
                   setMediaExt(ext);
                   setMediaName(name);
                   if (path && window.electronAPI) {
-                    void window.electronAPI
+                    const api = window.electronAPI;
+                    void api
                       .setDraftMediaFromFile({
                         localPath: path,
                         fileName: name,
                         mediaType: type,
-                        mimeType: type === 'video' ? `video/${ext || 'mp4'}` : `image/${ext === 'jpg' ? 'jpeg' : ext || 'jpeg'}`,
-                        ext: ext || (type === 'video' ? 'mp4' : 'jpg')
+                        mimeType:
+                          type === 'video'
+                            ? ext === 'mov'
+                              ? 'video/quicktime'
+                              : `video/${ext || 'mp4'}`
+                            : `image/${ext === 'jpg' ? 'jpeg' : ext || 'jpeg'}`,
+                        ext: ext || (type === 'video' ? 'mp4' : 'jpg'),
+                        ...(thumbnailDataUrl ? { thumbnailDataUrl } : {})
                       })
                       .then((res) => {
+                        if (seq !== mediaSyncSeqRef.current) {
+                          if (res.ok && res.draft && prevBlob && prevBlob.blobUrl !== localVideoBlobRef.current?.blobUrl) {
+                            URL.revokeObjectURL(prevBlob.blobUrl);
+                          }
+                          if (preview.startsWith('blob:') && preview !== localVideoBlobRef.current?.blobUrl) {
+                            URL.revokeObjectURL(preview);
+                          }
+                          if (res.ok && res.draft) {
+                            lastDraftRevRef.current = Math.max(lastDraftRevRef.current, res.draft.rev);
+                          }
+                          return;
+                        }
                         if (res.ok && res.draft) {
+                          if (prevBlob && prevBlob.blobUrl !== preview) {
+                            URL.revokeObjectURL(prevBlob.blobUrl);
+                          }
                           lastDraftRevRef.current = Math.max(lastDraftRevRef.current, res.draft.rev);
+                        } else {
+                          if (preview.startsWith('blob:') && preview !== prevBlob?.blobUrl) {
+                            URL.revokeObjectURL(preview);
+                          }
+                          localVideoBlobRef.current = prevBlob;
+                          notify('No se pudo adjuntar el archivo', res.reason || 'Error leyendo el archivo.', 'warn');
+                          if (res.draft) {
+                            applyIncomingDraft(res.draft, true);
+                          }
                         }
                       })
-                      .catch(() => {});
+                      .catch(async () => {
+                        if (seq !== mediaSyncSeqRef.current) {
+                          if (preview.startsWith('blob:') && preview !== localVideoBlobRef.current?.blobUrl) {
+                            URL.revokeObjectURL(preview);
+                          }
+                          return;
+                        }
+                        if (preview.startsWith('blob:') && preview !== prevBlob?.blobUrl) {
+                          URL.revokeObjectURL(preview);
+                        }
+                        localVideoBlobRef.current = prevBlob;
+                        notify('No se pudo guardar el adjunto', 'Intenta seleccionar el archivo nuevamente.', 'error');
+                        const current = await api.getCampaignDraft().catch(() => null);
+                        if (seq === mediaSyncSeqRef.current && current) {
+                          applyIncomingDraft(current, true);
+                        }
+                      });
+                  } else if (prevBlob && prevBlob.blobUrl !== preview) {
+                    URL.revokeObjectURL(prevBlob.blobUrl);
                   }
                 }}
                 onClearMedia={() => {
-                  if (mediaPreview.startsWith('blob:')) URL.revokeObjectURL(mediaPreview);
+                  const seq = ++mediaSyncSeqRef.current;
+                  const prevBlob = localVideoBlobRef.current;
                   setMediaPreview('');
                   setMediaPath('');
                   setMediaType('image');
                   setMediaExt('jpg');
                   setMediaName('');
                   if (window.electronAPI) {
-                    void window.electronAPI
+                    const api = window.electronAPI;
+                    void api
                       .setDraftMediaFromFile(null)
                       .then((res) => {
+                        if (seq !== mediaSyncSeqRef.current) {
+                          if (prevBlob && prevBlob.blobUrl !== localVideoBlobRef.current?.blobUrl) {
+                            URL.revokeObjectURL(prevBlob.blobUrl);
+                          }
+                          if (res.ok && res.draft) {
+                            lastDraftRevRef.current = Math.max(lastDraftRevRef.current, res.draft.rev);
+                          }
+                          return;
+                        }
                         if (res.ok && res.draft) {
+                          if (prevBlob) {
+                            URL.revokeObjectURL(prevBlob.blobUrl);
+                          }
+                          localVideoBlobRef.current = null;
                           lastDraftRevRef.current = Math.max(lastDraftRevRef.current, res.draft.rev);
+                        } else {
+                          localVideoBlobRef.current = prevBlob;
+                          notify('No se pudo quitar el adjunto', res.reason || 'Campaña activa.', 'warn');
+                          if (res.draft) {
+                            applyIncomingDraft(res.draft, true);
+                          }
                         }
                       })
-                      .catch(() => {});
+                      .catch(async () => {
+                        if (seq !== mediaSyncSeqRef.current) return;
+                        localVideoBlobRef.current = prevBlob;
+                        notify('No se pudo quitar el adjunto', 'Error comunicando con la aplicación.', 'error');
+                        const current = await api.getCampaignDraft().catch(() => null);
+                        if (seq === mediaSyncSeqRef.current && current) {
+                          applyIncomingDraft(current, true);
+                        }
+                      });
+                  } else if (prevBlob) {
+                    URL.revokeObjectURL(prevBlob.blobUrl);
+                    localVideoBlobRef.current = null;
                   }
                 }}
                 minDelay={minDelay}

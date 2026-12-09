@@ -9,6 +9,7 @@ import {
   Clock,
   Eye,
   FileSpreadsheet,
+  Film,
   Image as ImageIcon,
   Loader2,
   Plus,
@@ -58,7 +59,15 @@ interface CampaignViewProps {
   mediaPreview: string;
   mediaType: 'image' | 'video';
   mediaName: string;
-  onSetMedia: (payload: { preview: string; path: string; type: 'image' | 'video'; ext: string; name: string }) => void;
+  hasMedia: boolean;
+  onSetMedia: (payload: {
+    preview: string;
+    path: string;
+    type: 'image' | 'video';
+    ext: string;
+    name: string;
+    thumbnailDataUrl?: string;
+  }) => void;
   onClearMedia: () => void;
   minDelay: number;
   maxDelay: number;
@@ -111,6 +120,77 @@ function formatCountdown(totalSeconds: number): string {
   return `${pad(mins)}:${pad(secs)}`;
 }
 
+function extractVideoThumbnail(blobUrl: string): Promise<string> {
+  return new Promise((resolve) => {
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+
+    let settled = false;
+    const finish = (result: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      video.removeEventListener('loadeddata', onLoadedData);
+      video.removeEventListener('seeked', onSeeked);
+      video.removeEventListener('error', onError);
+      video.removeAttribute('src');
+      video.load();
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => finish(''), 2000);
+
+    const drawFrame = () => {
+      try {
+        const vw = video.videoWidth || 0;
+        const vh = video.videoHeight || 0;
+        if (vw <= 0 || vh <= 0) {
+          finish('');
+          return;
+        }
+        const scale = Math.min(1, 320 / vw);
+        const w = Math.max(1, Math.round(vw * scale));
+        const h = Math.max(1, Math.round(vh * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          finish('');
+          return;
+        }
+        ctx.drawImage(video, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.65);
+        finish(dataUrl.length <= 55_000 ? dataUrl : '');
+      } catch {
+        finish('');
+      }
+    };
+
+    const onSeeked = () => drawFrame();
+    const onError = () => finish('');
+    const onLoadedData = () => {
+      const targetTime = Number.isFinite(video.duration) && video.duration > 0.3 ? 0.1 : 0;
+      if (targetTime > 0 && video.currentTime < targetTime) {
+        try {
+          video.currentTime = targetTime;
+        } catch {
+          drawFrame();
+        }
+      } else {
+        drawFrame();
+      }
+    };
+
+    video.addEventListener('loadeddata', onLoadedData);
+    video.addEventListener('seeked', onSeeked);
+    video.addEventListener('error', onError);
+    video.src = blobUrl;
+  });
+}
+
 export function CampaignView({
   contacts,
   onSetContacts,
@@ -127,6 +207,7 @@ export function CampaignView({
   mediaPreview,
   mediaType,
   mediaName,
+  hasMedia,
   onSetMedia,
   onClearMedia,
   minDelay,
@@ -159,11 +240,24 @@ export function CampaignView({
   const [newTagValue, setNewTagValue] = useState('');
   const [previewSeed, setPreviewSeed] = useState(1);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [isProcessingMedia, setIsProcessingMedia] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textAreaRef = useRef<HTMLTextAreaElement>(null);
   const manualInputRef = useRef<HTMLInputElement>(null);
   const tagLabelInputRef = useRef<HTMLInputElement>(null);
+  const mediaUploadSeqRef = useRef(0);
+  const isSendingRef = useRef(isSending);
+  useEffect(() => {
+    isSendingRef.current = isSending;
+  }, [isSending]);
+
+  useEffect(() => {
+    const seqRef = mediaUploadSeqRef;
+    return () => {
+      seqRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isSending) return;
@@ -377,35 +471,58 @@ export function CampaignView({
   const { getRootProps, getInputProps, isDragActive } = useDropzone({
     onDrop,
     accept: ACCEPTED_FILE_TYPES,
-    multiple: false
+    multiple: false,
+    disabled: isSending
   });
 
-  const handleMediaUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleMediaUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+    e.target.value = '';
+    if (!file || isSending) return;
 
     const isVideo = file.type.startsWith('video/') || /\.(mp4|mov|webm)$/i.test(file.name);
     const ext = file.name.split('.').pop()?.toLowerCase() || (isVideo ? 'mp4' : 'jpg');
     const nativePath = window.electronAPI?.getPathForFile?.(file) || '';
 
+    if (!nativePath) {
+      onNotify(
+        isVideo ? 'No se pudo leer la ruta del video' : 'No se pudo leer la ruta de la imagen',
+        'Intenta seleccionar el archivo nuevamente.',
+        'error'
+      );
+      return;
+    }
+
+    const seq = ++mediaUploadSeqRef.current;
+
     if (isVideo) {
-      if (!nativePath) {
-        onNotify('Archivo no compatible', 'Para videos adjuntos utiliza la aplicación de escritorio.', 'warn');
-        return;
-      }
+      setIsProcessingMedia(true);
       const objectUrl = URL.createObjectURL(file);
-      onSetMedia({
-        preview: objectUrl,
-        path: nativePath,
-        type: 'video',
-        ext,
-        name: file.name
-      });
+      try {
+        const thumbnailDataUrl = await extractVideoThumbnail(objectUrl);
+        if (mediaUploadSeqRef.current !== seq || isSendingRef.current) {
+          URL.revokeObjectURL(objectUrl);
+          return;
+        }
+        onSetMedia({
+          preview: objectUrl,
+          path: nativePath,
+          type: 'video',
+          ext,
+          name: file.name,
+          ...(thumbnailDataUrl ? { thumbnailDataUrl } : {})
+        });
+      } finally {
+        if (mediaUploadSeqRef.current === seq) {
+          setIsProcessingMedia(false);
+        }
+      }
       return;
     }
 
     const reader = new FileReader();
     reader.onload = () => {
+      if (mediaUploadSeqRef.current !== seq || isSendingRef.current) return;
       onSetMedia({
         preview: reader.result as string,
         path: nativePath,
@@ -500,7 +617,7 @@ export function CampaignView({
     const maxPerMin = settings.safety.maxPerMinute || 3;
     const cadenceSec = maxPerMin > 0 ? Math.max(avgDelaySec, 60 / maxPerMin) : avgDelaySec;
     const typingSec = Math.max(2, Math.min(messageText.length * 0.115, 20)) + 0.85;
-    const mediaSec = mediaPreview ? 5.5 : 0;
+    const mediaSec = hasMedia ? 5.5 : 0;
     const checkSec = settings.safety.checkRegisteredBeforeSend ? 0.35 : 0;
     const reviewSec = 37.5 / 11;
     let total = contacts.length * (cadenceSec + typingSec + mediaSec + checkSec + reviewSec);
@@ -509,7 +626,7 @@ export function CampaignView({
       total += breaks * settings.safety.restMinutes * 60;
     }
     return Math.round(total);
-  }, [contacts.length, minDelay, maxDelay, messageText.length, mediaPreview, settings.safety]);
+  }, [contacts.length, minDelay, maxDelay, messageText.length, hasMedia, settings.safety]);
 
   const liveStepRemainingSec = activeDelay
     ? Math.max(0, Math.ceil(((activeDelay.startedAtMs || nowMs) + activeDelay.delay - nowMs) / 1000))
@@ -975,25 +1092,38 @@ export function CampaignView({
                     isDark ? 'bg-[#005C4B] text-slate-100' : 'bg-[#D9FDD3] text-slate-900'
                   }`}
                 >
-                  {mediaPreview && (
-                    mediaType === 'video' && !mediaPreview.startsWith('data:image/') ? (
-                      <video
-                        src={mediaPreview}
-                        controls
-                        className="w-full max-h-28 rounded-lg bg-black"
-                      />
-                    ) : (
-                      <div className="relative">
-                        <img
+                  {hasMedia && (
+                    mediaPreview ? (
+                      mediaType === 'video' && !mediaPreview.startsWith('data:image/') ? (
+                        <video
                           src={mediaPreview}
-                          alt="Vista previa adjunto"
-                          className="w-full max-h-28 object-cover rounded-lg"
+                          controls
+                          className="w-full max-h-28 rounded-lg bg-black"
                         />
-                        {mediaType === 'video' && (
-                          <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/75 text-white text-[10px] font-bold">
-                            VIDEO
-                          </span>
+                      ) : (
+                        <div className="relative">
+                          <img
+                            src={mediaPreview}
+                            alt="Vista previa adjunto"
+                            className="w-full max-h-28 object-cover rounded-lg"
+                          />
+                          {mediaType === 'video' && (
+                            <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/75 text-white text-[10px] font-bold">
+                              VIDEO
+                            </span>
+                          )}
+                        </div>
+                      )
+                    ) : (
+                      <div className="relative w-full h-24 rounded-lg bg-slate-900 text-slate-200 flex items-center justify-center">
+                        {mediaType === 'video' ? (
+                          <Film className="w-7 h-7 opacity-80" />
+                        ) : (
+                          <ImageIcon className="w-7 h-7 opacity-80" />
                         )}
+                        <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/75 text-white text-[10px] font-bold">
+                          {mediaType === 'video' ? 'VIDEO' : 'IMAGEN'}
+                        </span>
                       </div>
                     )
                   )}
@@ -1028,37 +1158,51 @@ export function CampaignView({
                 </p>
               </div>
             </div>
-            {mediaPreview && (
+            {hasMedia && (
               <button
                 type="button"
+                disabled={isSending}
                 onClick={handleRemoveMedia}
-                className="text-xs text-rose-600 dark:text-rose-400 hover:underline font-semibold flex items-center gap-1"
+                className="text-xs text-rose-600 dark:text-rose-400 hover:underline font-semibold flex items-center gap-1 disabled:opacity-40 disabled:no-underline"
               >
                 <X className="w-3.5 h-3.5" /> Quitar
               </button>
             )}
           </div>
 
-          {mediaPreview ? (
+          {hasMedia ? (
             <div className={`rounded-xl border p-3 flex items-center gap-4 ${subSurfaceClass}`}>
-              {mediaType === 'video' && !mediaPreview.startsWith('data:image/') ? (
-                <video
-                  src={mediaPreview}
-                  controls
-                  className="w-24 h-20 object-cover rounded-lg border border-black/10 bg-black shrink-0"
-                />
-              ) : (
-                <div className="relative shrink-0">
-                  <img
+              {mediaPreview ? (
+                mediaType === 'video' && !mediaPreview.startsWith('data:image/') ? (
+                  <video
                     src={mediaPreview}
-                    alt="Adjunto de campaña"
-                    className="w-20 h-20 object-cover rounded-lg border border-black/10"
+                    controls
+                    className="w-24 h-20 object-cover rounded-lg border border-black/10 bg-black shrink-0"
                   />
-                  {mediaType === 'video' && (
-                    <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-black/75 text-white text-[9px] font-bold">
-                      VIDEO
-                    </span>
+                ) : (
+                  <div className="relative shrink-0">
+                    <img
+                      src={mediaPreview}
+                      alt="Adjunto de campaña"
+                      className="w-20 h-20 object-cover rounded-lg border border-black/10"
+                    />
+                    {mediaType === 'video' && (
+                      <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-black/75 text-white text-[9px] font-bold">
+                        VIDEO
+                      </span>
+                    )}
+                  </div>
+                )
+              ) : (
+                <div className="relative w-20 h-20 rounded-lg border border-black/10 bg-slate-900 text-slate-200 flex items-center justify-center shrink-0">
+                  {mediaType === 'video' ? (
+                    <Film className="w-7 h-7 opacity-80" />
+                  ) : (
+                    <ImageIcon className="w-7 h-7 opacity-80" />
                   )}
+                  <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-black/75 text-white text-[9px] font-bold">
+                    {mediaType === 'video' ? 'VIDEO' : 'IMAGEN'}
+                  </span>
                 </div>
               )}
               <div className="min-w-0 flex-1 space-y-1">
@@ -1084,14 +1228,17 @@ export function CampaignView({
               />
               <button
                 type="button"
+                disabled={isSending || isProcessingMedia}
                 onClick={() => fileInputRef.current?.click()}
-                className={`w-full py-3.5 px-4 border-2 border-dashed rounded-xl text-xs font-semibold transition-colors ${
+                className={`w-full py-3.5 px-4 border-2 border-dashed rounded-xl text-xs font-semibold transition-colors disabled:opacity-40 ${
                   isDark
                     ? 'border-[#2D333B] hover:border-fc-500/60 bg-[#0F1318] text-slate-300'
                     : 'border-slate-200 hover:border-fc-500 bg-slate-50/70 text-slate-700'
                 }`}
               >
-                + Seleccionar Imagen o Video (PNG, JPG, WebP, MP4, MOV)
+                {isProcessingMedia
+                  ? 'Procesando vista previa del archivo...'
+                  : '+ Seleccionar Imagen o Video (PNG, JPG, WebP, MP4, MOV)'}
               </button>
             </div>
           )}

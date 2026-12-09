@@ -221,6 +221,11 @@ export class BulkSenderService {
     const safety = appSettings?.safety;
     this.config = {
       ...this.config,
+      sharedImageDataUrl: undefined,
+      sharedMediaPath: undefined,
+      sharedMediaType: undefined,
+      sharedMediaExt: undefined,
+      storageDir: undefined,
       ...(safety
         ? {
             maxPerMinute: safety.maxPerMinute,
@@ -303,6 +308,13 @@ export class BulkSenderService {
       await logger.init();
 
       const campaignMedia = await this.resolveCampaignMedia();
+      if (!campaignMedia && uniqueTasks.every((t) => !(t.text || '').trim())) {
+        this.logToWindow(
+          'Campaña cancelada: no hay texto redactado y el archivo multimedia adjunto no se pudo cargar.',
+          'error'
+        );
+        return;
+      }
 
       await this.store.saveCampaignMedia(campaignMedia);
       await this.store.seedContacts(
@@ -359,6 +371,13 @@ export class BulkSenderService {
 
       const needsMedia = pendingRecords.some((r) => r.hasMedia);
       const savedMedia = needsMedia ? await this.store.loadCampaignMedia() : null;
+      if (!savedMedia && pendingRecords.every((r) => !(r.text || '').trim())) {
+        this.logToWindow(
+          'Reanudación cancelada: no hay texto redactado y el archivo multimedia en caché no está disponible.',
+          'error'
+        );
+        return;
+      }
       if (needsMedia && !savedMedia) {
         this.logToWindow('Aviso: no se encontró el archivo multimedia en caché; se reanudará solo con texto.', 'warn');
       }
@@ -414,6 +433,7 @@ export class BulkSenderService {
     }
     const footer = (this.config.optOutFooterText || '').trim();
     if (!footer) return userText;
+    if (!userText) return footer;
     return `${userText}\n\n—\n${footer}`;
   }
 

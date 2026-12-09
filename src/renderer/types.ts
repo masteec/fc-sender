@@ -197,6 +197,7 @@ declare global {
           mediaType: 'image' | 'video';
           mimeType: string;
           ext: string;
+          thumbnailDataUrl?: string;
         } | null
       ) => Promise<{ ok: boolean; blocked?: boolean; reason?: string; draft: CampaignDraftState }>;
       onDraftUpdated: (callback: (draft: CampaignDraftState) => void) => () => void;

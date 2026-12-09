@@ -111,11 +111,15 @@ export class CampaignDraftStore {
             : DEFAULT_SPINTAX_TAGS.map((t) => ({ ...t }));
 
         let media: CampaignMediaMeta = parsed.media?.hasMedia ? { ...parsed.media } : { ...EMPTY_MEDIA };
-        if (media.hasMedia && media.localPath) {
-          try {
-            await fs.access(media.localPath);
-          } catch {
+        if (media.hasMedia) {
+          if (!media.localPath) {
             media = { ...EMPTY_MEDIA };
+          } else {
+            try {
+              await fs.access(media.localPath);
+            } catch {
+              media = { ...EMPTY_MEDIA };
+            }
           }
         }
 

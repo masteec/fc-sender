@@ -31,6 +31,8 @@ export class WhatsAppService {
   private draftStore: CampaignDraftStore;
   private companionBridge: CompanionBridgeService;
   private imageProcessor = new ImageVariantProcessor();
+  private mediaMutationChain: Promise<unknown> = Promise.resolve();
+  private mediaMutationSeq = 0;
   private currentStatus: EvolutionConnectionPayload = {
     status: 'CONNECTING',
     message: 'Iniciando motor Evolution...'
@@ -449,34 +451,66 @@ export class WhatsAppService {
       'draft-set-media-from-file',
       async (
         _event,
-        input: { localPath: string; fileName: string; mediaType: 'image' | 'video'; mimeType: string; ext: string } | null
+        input: {
+          localPath: string;
+          fileName: string;
+          mediaType: 'image' | 'video';
+          mimeType: string;
+          ext: string;
+          thumbnailDataUrl?: string;
+        } | null
       ) => {
-        if (!input) {
-          return this.draftStore.clearMedia('desktop');
-        }
-        try {
-          const stat = await fs.stat(input.localPath);
-          let thumbnailDataUrl = '';
-          if (input.mediaType === 'image') {
-            const buf = await fs.readFile(input.localPath);
-            thumbnailDataUrl = await this.imageProcessor.generateThumbnailDataUrl(buf, 320);
+        const mySeq = ++this.mediaMutationSeq;
+        const run = async () => {
+          if (mySeq !== this.mediaMutationSeq) {
+            return { ok: true, draft: await this.draftStore.init() };
           }
-          const media: CampaignMediaMeta = {
-            hasMedia: true,
-            mediaType: input.mediaType,
-            filename: input.fileName || path.basename(input.localPath),
-            mimeType: input.mimeType || (input.mediaType === 'video' ? 'video/mp4' : 'image/jpeg'),
-            ext: input.ext || (input.mediaType === 'video' ? 'mp4' : 'jpg'),
-            sizeBytes: stat.size,
-            localPath: input.localPath,
-            thumbnailDataUrl,
-            source: 'desktop'
-          };
-          return this.draftStore.setMedia(media, 'desktop');
-        } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : 'No se pudo leer el archivo multimedia.';
-          return { ok: false, reason: msg, draft: this.draftStore.getDraft() };
-        }
+          if (!input) {
+            return this.draftStore.clearMedia('desktop');
+          }
+          try {
+            const stat = await fs.stat(input.localPath);
+            if (mySeq !== this.mediaMutationSeq) {
+              return { ok: true, draft: await this.draftStore.init() };
+            }
+            let thumbnailDataUrl = '';
+            if (input.mediaType === 'image') {
+              const buf = await fs.readFile(input.localPath);
+              if (mySeq !== this.mediaMutationSeq) {
+                return { ok: true, draft: await this.draftStore.init() };
+              }
+              thumbnailDataUrl = await this.imageProcessor.generateThumbnailDataUrl(buf, 320);
+            } else if (
+              typeof input.thumbnailDataUrl === 'string' &&
+              input.thumbnailDataUrl.startsWith('data:image/') &&
+              input.thumbnailDataUrl.length <= 60_000
+            ) {
+              thumbnailDataUrl = input.thumbnailDataUrl;
+            }
+            if (mySeq !== this.mediaMutationSeq) {
+              return { ok: true, draft: await this.draftStore.init() };
+            }
+            const media: CampaignMediaMeta = {
+              hasMedia: true,
+              mediaType: input.mediaType,
+              filename: input.fileName || path.basename(input.localPath),
+              mimeType: input.mimeType || (input.mediaType === 'video' ? 'video/mp4' : 'image/jpeg'),
+              ext: input.ext || (input.mediaType === 'video' ? 'mp4' : 'jpg'),
+              sizeBytes: stat.size,
+              localPath: input.localPath,
+              thumbnailDataUrl,
+              source: 'desktop'
+            };
+            return this.draftStore.setMedia(media, 'desktop');
+          } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : 'No se pudo leer el archivo multimedia.';
+            return { ok: false, reason: msg, draft: this.draftStore.getDraft() };
+          }
+        };
+
+        const queued = this.mediaMutationChain.then(run, run);
+        this.mediaMutationChain = queued.catch(() => {});
+        return queued;
       }
     );
 
