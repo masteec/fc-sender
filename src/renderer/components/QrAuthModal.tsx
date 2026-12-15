@@ -8,6 +8,7 @@ interface QrAuthModalProps {
   open: boolean;
   waStatus: WhatsAppStatus;
   onClose: () => void;
+  onReconnect?: () => void;
   onResetSession: () => void;
   isResetting?: boolean;
   isSending?: boolean;
@@ -18,6 +19,7 @@ export function QrAuthModal({
   open,
   waStatus,
   onClose,
+  onReconnect,
   onResetSession,
   isResetting = false,
   isSending = false,
@@ -125,25 +127,37 @@ export function QrAuthModal({
                   </p>
                 )}
 
-                <button
-                  type="button"
-                  disabled={isResetting || isSending}
-                  onClick={onResetSession}
-                  className={`mt-2 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-colors disabled:opacity-40 ${
-                    waStatus.needsManualReset || (waStatus.reconnectAttempt ?? 0) >= 2
-                      ? 'bg-fc-600 hover:bg-fc-700 text-white'
-                      : isDark
-                      ? 'border border-[#30363D] bg-[#1D232C] text-slate-200 hover:border-fc-500'
-                      : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  {isResetting ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <RefreshCw className="w-3.5 h-3.5" />
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  {onReconnect && (
+                    <button
+                      type="button"
+                      disabled={isResetting}
+                      onClick={onReconnect}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-fc-600 hover:bg-fc-700 text-white transition-colors disabled:opacity-40"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      Reintentar conexión
+                    </button>
                   )}
-                  {isResetting ? 'Reiniciando sesión...' : 'Generar nuevo QR (Reiniciar sesión)'}
-                </button>
+
+                  <button
+                    type="button"
+                    disabled={isResetting || isSending}
+                    onClick={onResetSession}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-colors disabled:opacity-40 ${
+                      isDark
+                        ? 'border border-[#30363D] bg-[#1D232C] text-slate-200 hover:border-fc-500'
+                        : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    {isResetting ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <QrCode className="w-3.5 h-3.5" />
+                    )}
+                    {isResetting ? 'Reiniciando sesión...' : 'Generar nuevo QR (Reiniciar sesión)'}
+                  </button>
+                </div>
               </div>
             )}
           </motion.div>

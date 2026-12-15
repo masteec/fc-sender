@@ -8,6 +8,8 @@ interface TopBarProps {
   isSending: boolean;
   isPaused?: boolean;
   contactsCount: number;
+  pendingCount?: number;
+  alreadySentCount?: number;
   queuedCount: number;
   canStartCampaign: boolean;
   onToggleTheme: () => void;
@@ -52,6 +54,8 @@ export function TopBar({
   isSending,
   isPaused,
   contactsCount,
+  pendingCount,
+  alreadySentCount = 0,
   queuedCount,
   canStartCampaign,
   onToggleTheme,
@@ -125,7 +129,13 @@ export function TopBar({
             className="px-4 py-2 rounded-xl bg-fc-600 hover:bg-fc-700 text-white font-bold text-xs tracking-wide shadow-xs transition-all disabled:opacity-40 flex items-center gap-2"
           >
             <Play className="w-3.5 h-3.5 fill-white" />
-            <span>Iniciar Campaña ({contactsCount})</span>
+            <span>
+              {alreadySentCount > 0
+                ? (pendingCount ?? 0) > 0
+                  ? `Continuar Campaña (${pendingCount} pend.)`
+                  : `Todos enviados (${alreadySentCount})`
+                : `Iniciar Campaña (${contactsCount})`}
+            </span>
           </button>
         ) : (
           <div className="flex items-center gap-2">

@@ -37,6 +37,7 @@ export interface BulkSenderConfig {
   sharedMediaType?: 'image' | 'video';
   sharedMediaExt?: string;
   storageDir?: string;
+  preserveSent?: boolean;
 }
 
 export interface BulkLiveSnapshot {
@@ -226,6 +227,7 @@ export class BulkSenderService {
       sharedMediaType: undefined,
       sharedMediaExt: undefined,
       storageDir: undefined,
+      preserveSent: undefined,
       ...(safety
         ? {
             maxPerMinute: safety.maxPerMinute,
@@ -317,19 +319,40 @@ export class BulkSenderService {
       }
 
       await this.store.saveCampaignMedia(campaignMedia);
+      const shouldPreserveSent = this.config.preserveSent !== false;
+      const todayAuditSent = shouldPreserveSent
+        ? new Set(await CSVLogger.readTodaySentContacts(storageDir, this.store.getClearedAt()))
+        : undefined;
       await this.store.seedContacts(
         uniqueTasks.map((t) => ({
           phone: t.number,
           text: t.text,
           hasMedia: Boolean(campaignMedia)
         })),
-        true
+        !shouldPreserveSent,
+        todayAuditSent
       );
 
       const pendingRecords: ContactRecord[] = ArrayUtils.shuffle(this.store.getPendingContacts());
+      const skippedAlreadySent = uniqueTasks.length - pendingRecords.length;
+      if (shouldPreserveSent && skippedAlreadySent > 0) {
+        this.logToWindow(
+          pendingRecords.length > 0
+            ? `Se omitieron ${skippedAlreadySent} contacto(s) ya enviados previamente. Continuando con ${pendingRecords.length} pendiente(s)...`
+            : `Todos los ${skippedAlreadySent} contacto(s) de esta lista ya fueron enviados previamente.`,
+          pendingRecords.length > 0 ? 'info' : 'success'
+        );
+      }
 
       if (pendingRecords.length === 0) {
-        this.logToWindow('No hay contactos válidos pendientes en la cola.', 'warn');
+        if (!shouldPreserveSent || skippedAlreadySent === 0) {
+          this.logToWindow('No hay contactos válidos pendientes en la cola.', 'warn');
+        } else {
+          this.logToWindow(
+            'Todos los contactos de esta lista ya fueron enviados. Usa "Reiniciar progreso" si deseas volver a enviarles.',
+            'info'
+          );
+        }
         return;
       }
 

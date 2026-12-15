@@ -80,6 +80,7 @@ export interface BulkSenderConfig {
   sharedMediaPath?: string;
   sharedMediaType?: 'image' | 'video';
   sharedMediaExt?: string;
+  preserveSent?: boolean;
 }
 
 export interface BulkFinishData {
@@ -115,6 +116,7 @@ export interface QueueSummary {
   failed: number;
   skipped: number;
   records: ContactRecord[];
+  sentPhones?: string[];
 }
 
 export interface BlacklistEntry {
@@ -151,6 +153,7 @@ declare global {
       onWhatsAppStatus: (callback: (data: WhatsAppStatus) => void) => () => void;
       getWhatsAppStatus: () => void;
       logoutWhatsApp: () => Promise<{ ok: boolean; message?: string }>;
+      reconnectWhatsApp: () => Promise<{ ok: boolean }>;
       checkWhatsAppNumber: (phone: string) => Promise<{
         phone: string;
         valid: boolean;

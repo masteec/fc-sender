@@ -55,9 +55,11 @@ type BaileysModule = typeof import('@whiskeysockets/baileys');
 type WASocketType = ReturnType<BaileysModule['default']>;
 
 const FULL_HISTORY_MARKER = '.full_history_paired';
-const MAX_CONSECUTIVE_FAILURES = 4;
 const MAX_SELF_MEDIA_BUFFER = 5;
 const MAX_SELF_MEDIA_DOWNLOAD_BYTES = 25 * 1024 * 1024;
+const KEEP_ALIVE_INTERVAL_MS = 25_000;
+const CONNECT_TIMEOUT_MS = 30_000;
+const MAX_BAD_SESSION_RETRIES = 2;
 
 export class EmbeddedEvolutionService implements ITransportService {
   private authDir: string;
@@ -67,6 +69,7 @@ export class EmbeddedEvolutionService implements ITransportService {
   private downloadMediaMessageFn: BaileysModule['downloadMediaMessage'] | null = null;
   private selfMediaBuffer: SelfMediaEntry[] = [];
   private selfMediaWaiters: Array<(entry: SelfMediaEntry) => void> = [];
+  private readyWaiters: Array<(ok: boolean) => void> = [];
   private imageProcessor = new ImageVariantProcessor();
   private ready = false;
   private stopped = false;
@@ -74,6 +77,7 @@ export class EmbeddedEvolutionService implements ITransportService {
   private pendingFreshPairing = false;
   private generation = 0;
   private consecutiveFailures = 0;
+  private badSessionRetries = 0;
   private cachedBaileysVersion: [number, number, number] | undefined;
   private logoutInFlight: Promise<void> | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
@@ -95,6 +99,53 @@ export class EmbeddedEvolutionService implements ITransportService {
 
   public isReady(): boolean {
     return this.ready && Boolean(this.sock?.user?.id);
+  }
+
+  private resolveReadyWaiters(ok: boolean) {
+    if (this.readyWaiters.length === 0) return;
+    const waiters = this.readyWaiters.splice(0, this.readyWaiters.length);
+    for (const resolve of waiters) {
+      resolve(ok);
+    }
+  }
+
+  public async waitUntilReady(timeoutMs = 20_000, signal?: AbortSignal): Promise<boolean> {
+    if (this.isReady()) return true;
+    if (this.stopped || this.isLoggingOut || signal?.aborted) return false;
+    if (!this.sock && !this.reconnectTimer) {
+      this.reconnectIfNeeded();
+    }
+
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        this.readyWaiters = this.readyWaiters.filter((w) => w !== onReady);
+        resolve(ok);
+      };
+      const onReady = (ok: boolean) => done(ok && this.isReady());
+      const onAbort = () => done(false);
+      const timer = setTimeout(() => done(this.isReady()), timeoutMs);
+
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.readyWaiters.push(onReady);
+    });
+  }
+
+  public reconnectIfNeeded(): void {
+    if (this.stopped || this.isLoggingOut || this.isReady()) return;
+    this.consecutiveFailures = 0;
+    this.badSessionRetries = 0;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (!this.sock) {
+      void this.start();
+    }
   }
 
   public getConnectedPhone(): string | null {
@@ -211,18 +262,21 @@ export class EmbeddedEvolutionService implements ITransportService {
 
       if (this.stopped || this.isLoggingOut || myGen !== this.generation) return;
 
-      // ['FCSender Evolution', 'Desktop', '2.2.3'] muestra la app identificada como FCSender Evolution
+      // ['FCSender Evolution', 'Desktop', '2.3.2'] muestra la app identificada como FCSender Evolution
       // en Dispositivos Vinculados y mantiene webSubPlatform=WEB_BROWSER (evitando el cierre 428 de WIN32/DARWIN).
       const sock = makeWASocket({
         ...(version ? { version } : {}),
         auth: state,
         logger: this.logger,
         printQRInTerminal: false,
-        browser: ['FCSender Evolution', 'Desktop', '2.2.3'],
+        browser: ['FCSender Evolution', 'Desktop', '2.3.2'],
         syncFullHistory: enableFullHistory,
         ...(enableFullHistory ? { shouldSyncHistoryMessage: () => true } : {}),
         markOnlineOnConnect: false,
-        generateHighQualityLinkPreview: false
+        generateHighQualityLinkPreview: false,
+        keepAliveIntervalMs: KEEP_ALIVE_INTERVAL_MS,
+        connectTimeoutMs: CONNECT_TIMEOUT_MS,
+        retryRequestDelayMs: 500
       });
 
       this.sock = sock;
@@ -286,6 +340,7 @@ export class EmbeddedEvolutionService implements ITransportService {
         if (connection === 'open') {
           this.ready = true;
           this.consecutiveFailures = 0;
+          this.badSessionRetries = 0;
           const phone = this.getConnectedPhone();
           const name = sock.user?.name || '';
           const rawOwnLid = (sock.user as { lid?: string } | undefined)?.lid || null;
@@ -297,6 +352,7 @@ export class EmbeddedEvolutionService implements ITransportService {
             hasFullHistoryMarker = true;
           }
           this.pendingFreshPairing = false;
+          this.resolveReadyWaiters(true);
 
           if (phone && this.leadIndexStore) {
             void this.leadIndexStore.attachAccount(phone, isLegacySession, this.ownLid);
@@ -319,43 +375,81 @@ export class EmbeddedEvolutionService implements ITransportService {
           const errMsg = errObj?.message;
           const isRestartRequired = statusCode === DisconnectReason.restartRequired;
           const isConnectionReplaced = statusCode === DisconnectReason.connectionReplaced;
-          const isFatalSession =
+          const isDefinitelyLoggedOut =
             statusCode === DisconnectReason.loggedOut ||
+            statusCode === DisconnectReason.multideviceMismatch;
+          const isRecoverableSessionErr =
             statusCode === DisconnectReason.badSession ||
-            statusCode === DisconnectReason.multideviceMismatch ||
             statusCode === 403 ||
             statusCode === 405;
 
           console.warn('[Evolution] connection.close', {
             statusCode,
             message: errMsg,
-            consecutiveFailures: this.consecutiveFailures
+            consecutiveFailures: this.consecutiveFailures,
+            badSessionRetries: this.badSessionRetries
           });
 
           if (this.stopped) {
+            this.resolveReadyWaiters(false);
             this.onStatus({ status: 'DISCONNECTED', message: 'Motor detenido' });
             return;
           }
 
           if (isConnectionReplaced) {
             this.sock = null;
+            this.resolveReadyWaiters(false);
             this.onStatus({
               status: 'DISCONNECTED',
               disconnectCode: statusCode,
               needsManualReset: true,
               error: 'La sesión fue reemplazada por otra conexión activa.',
-              message: 'Tu sesión de WhatsApp fue reemplazada en otro dispositivo o ventana. Genera un nuevo QR para reconectar.'
+              message: 'Tu sesión de WhatsApp fue reemplazada en otro dispositivo o ventana. Usa "Reintentar conexión" o genera un nuevo QR.'
             });
             return;
           }
 
-          if (isFatalSession) {
-            this.consecutiveFailures = 0;
-            this.pendingFreshPairing = true;
+          if (statusCode === 405) {
+            this.cachedBaileysVersion = undefined;
+            this.consecutiveFailures++;
             this.onStatus({
               status: 'CONNECTING',
               disconnectCode: statusCode,
-              message: `Sesión inválida${statusCode ? ` (código ${statusCode})` : ''}. Generando nuevo QR...`
+              reconnectAttempt: this.consecutiveFailures,
+              message: 'Actualizando protocolo de WhatsApp y reconectando...'
+            });
+            this.sock = null;
+            this.reconnectTimer = setTimeout(() => {
+              void this.start();
+            }, 2500);
+            return;
+          }
+
+          if (isRecoverableSessionErr && this.badSessionRetries < MAX_BAD_SESSION_RETRIES) {
+            this.badSessionRetries++;
+            this.cachedBaileysVersion = undefined;
+            this.onStatus({
+              status: 'CONNECTING',
+              disconnectCode: statusCode,
+              reconnectAttempt: this.badSessionRetries,
+              message: `Restaurando sesión de WhatsApp (reintento ${this.badSessionRetries}/${MAX_BAD_SESSION_RETRIES})...`
+            });
+            this.sock = null;
+            this.reconnectTimer = setTimeout(() => {
+              void this.start();
+            }, 3000 * this.badSessionRetries);
+            return;
+          }
+
+          if (isDefinitelyLoggedOut || isRecoverableSessionErr) {
+            this.consecutiveFailures = 0;
+            this.badSessionRetries = 0;
+            this.pendingFreshPairing = true;
+            this.resolveReadyWaiters(false);
+            this.onStatus({
+              status: 'CONNECTING',
+              disconnectCode: statusCode,
+              message: `Sesión cerrada o expirada${statusCode ? ` (código ${statusCode})` : ''}. Generando nuevo QR...`
             });
             await this.leadIndexStore?.detachAccount();
             await fs.rm(this.authDir, { recursive: true, force: true }).catch(() => {});
@@ -371,20 +465,9 @@ export class EmbeddedEvolutionService implements ITransportService {
             this.consecutiveFailures++;
           }
 
-          if (this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-            this.sock = null;
-            this.onStatus({
-              status: 'DISCONNECTED',
-              disconnectCode: statusCode,
-              reconnectAttempt: this.consecutiveFailures,
-              needsManualReset: true,
-              error: errMsg || (statusCode ? `Código de desconexión ${statusCode}` : 'Sin respuesta de WhatsApp'),
-              message: `No se pudo reconectar tras ${this.consecutiveFailures} intentos${
-                statusCode ? ` (código ${statusCode})` : ''
-              }. Usa "Generar nuevo QR" para reiniciar la sesión.`
-            });
-            return;
-          }
+          const backoffMs = isRestartRequired
+            ? 500
+            : Math.min(60_000, 2000 * Math.pow(2, Math.min(Math.max(0, this.consecutiveFailures - 1), 4)));
 
           this.onStatus({
             status: 'CONNECTING',
@@ -393,14 +476,14 @@ export class EmbeddedEvolutionService implements ITransportService {
             error: errMsg,
             message: isRestartRequired
               ? 'Completando vinculación con WhatsApp...'
-              : `Reconectando sesión de WhatsApp (intento ${this.consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES})${
+              : `Reconectando sesión de WhatsApp en ${Math.round(backoffMs / 1000)}s (intento ${this.consecutiveFailures})${
                   statusCode ? ` · código ${statusCode}` : ''
                 }...`
           });
           this.sock = null;
           this.reconnectTimer = setTimeout(() => {
             void this.start();
-          }, isRestartRequired ? 500 : 3000);
+          }, backoffMs);
         }
       });
 
@@ -446,8 +529,7 @@ export class EmbeddedEvolutionService implements ITransportService {
       this.onStatus({
         status: 'DISCONNECTED',
         error: msg,
-        needsManualReset: this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES,
-        message: `Error: ${msg}`
+        message: `Error: ${msg} · Reintentando automáticamente...`
       });
       if (!this.stopped && !this.isLoggingOut) {
         this.reconnectTimer = setTimeout(() => {
@@ -465,10 +547,12 @@ export class EmbeddedEvolutionService implements ITransportService {
       this.isLoggingOut = true;
       this.pendingFreshPairing = true;
       this.consecutiveFailures = 0;
+      this.badSessionRetries = 0;
       const wasReady = this.ready;
       this.ready = false;
       this.ownLid = null;
       this.selfMediaBuffer = [];
+      this.resolveReadyWaiters(false);
 
       if (this.reconnectTimer) {
         clearTimeout(this.reconnectTimer);
@@ -518,6 +602,7 @@ export class EmbeddedEvolutionService implements ITransportService {
     this.ready = false;
     this.ownLid = null;
     this.selfMediaBuffer = [];
+    this.resolveReadyWaiters(false);
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -550,6 +635,9 @@ export class EmbeddedEvolutionService implements ITransportService {
 
     const clean = trimmed.replace(/\D/g, '');
     if (!clean || clean.length < 7) return { exists: false, verified: true };
+    if (!this.sock || !this.ready) {
+      await this.waitUntilReady(15_000, signal);
+    }
     if (!this.sock || !this.ready) return { exists: false, verified: false };
 
     try {
@@ -609,7 +697,15 @@ export class EmbeddedEvolutionService implements ITransportService {
   ): Promise<SendResult> {
     const start = Date.now();
     if (!this.sock || !this.ready) {
-      return { success: false, error: 'Sesión de WhatsApp no conectada', statusCode: 401, latencyMs: 0 };
+      const recovered = await this.waitUntilReady(20_000, signal);
+      if (!recovered || !this.sock || !this.ready) {
+        return {
+          success: false,
+          error: 'Sesión de WhatsApp reconectando (espera agotada)',
+          statusCode: this.stopped || this.isLoggingOut ? 401 : 503,
+          latencyMs: Date.now() - start
+        };
+      }
     }
 
     const jid = resolvedJid || this.toJid(recipient);
@@ -618,7 +714,15 @@ export class EmbeddedEvolutionService implements ITransportService {
       return { success: false, error: 'Envío cancelado', latencyMs: Date.now() - start };
     }
     if (!this.sock || !this.ready) {
-      return { success: false, error: 'Sesión de WhatsApp desconectada durante el envío', statusCode: 401, latencyMs: Date.now() - start };
+      const recovered = await this.waitUntilReady(12_000, signal);
+      if (!recovered || !this.sock || !this.ready) {
+        return {
+          success: false,
+          error: 'Sesión de WhatsApp desconectada temporalmente durante el envío',
+          statusCode: this.stopped || this.isLoggingOut ? 401 : 503,
+          latencyMs: Date.now() - start
+        };
+      }
     }
 
     try {
@@ -650,7 +754,15 @@ export class EmbeddedEvolutionService implements ITransportService {
   ): Promise<SendResult> {
     const start = Date.now();
     if (!this.sock || !this.ready) {
-      return { success: false, error: 'Sesión de WhatsApp no conectada', statusCode: 401, latencyMs: 0 };
+      const recovered = await this.waitUntilReady(20_000, signal);
+      if (!recovered || !this.sock || !this.ready) {
+        return {
+          success: false,
+          error: 'Sesión de WhatsApp reconectando (espera agotada)',
+          statusCode: this.stopped || this.isLoggingOut ? 401 : 503,
+          latencyMs: Date.now() - start
+        };
+      }
     }
 
     const jid = resolvedJid || this.toJid(recipient);
@@ -659,7 +771,15 @@ export class EmbeddedEvolutionService implements ITransportService {
       return { success: false, error: 'Envío cancelado', latencyMs: Date.now() - start };
     }
     if (!this.sock || !this.ready) {
-      return { success: false, error: 'Sesión de WhatsApp desconectada durante el envío', statusCode: 401, latencyMs: Date.now() - start };
+      const recovered = await this.waitUntilReady(12_000, signal);
+      if (!recovered || !this.sock || !this.ready) {
+        return {
+          success: false,
+          error: 'Sesión de WhatsApp desconectada temporalmente durante el envío',
+          statusCode: this.stopped || this.isLoggingOut ? 401 : 503,
+          latencyMs: Date.now() - start
+        };
+      }
     }
 
     try {

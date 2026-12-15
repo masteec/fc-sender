@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { CampaignView } from './components/CampaignView';
@@ -112,6 +112,7 @@ function App() {
     message: 'Iniciando motor Evolution...'
   });
   const [qrModalDismissed, setQrModalDismissed] = useState(false);
+  const [qrModalManualOpen, setQrModalManualOpen] = useState(false);
   const [isResettingSession, setIsResettingSession] = useState(false);
   const [isLeadExtractorOpen, setIsLeadExtractorOpen] = useState(false);
   const [leadSyncStatus, setLeadSyncStatus] = useState<LeadSyncStatus>({
@@ -173,6 +174,37 @@ function App() {
   });
   const [blacklistEntries, setBlacklistEntries] = useState<BlacklistEntry[]>([]);
   const [optOutKeywords, setOptOutKeywords] = useState<string[]>([]);
+  const [liveSentKeys, setLiveSentKeys] = useState<string[]>([]);
+
+  const sentPhonesSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const raw of queueSummary.sentPhones || []) {
+      const key = getLooseTargetId(raw);
+      if (key) set.add(key);
+    }
+    for (const rec of queueSummary.records || []) {
+      if (rec.status === 'sent') {
+        const key = getLooseTargetId(rec.phone);
+        if (key) set.add(key);
+      }
+    }
+    for (const key of liveSentKeys) {
+      if (key) set.add(key);
+    }
+    return set;
+  }, [queueSummary.sentPhones, queueSummary.records, liveSentKeys]);
+
+  const { alreadySentCount, pendingToSendCount } = useMemo(() => {
+    let sentCount = 0;
+    for (const c of contacts) {
+      const key = getLooseTargetId(c.phone);
+      if (key && sentPhonesSet.has(key)) sentCount++;
+    }
+    return {
+      alreadySentCount: sentCount,
+      pendingToSendCount: Math.max(0, contacts.length - sentCount)
+    };
+  }, [contacts, sentPhonesSet]);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [confirmState, setConfirmState] = useState<ConfirmActionState>(null);
@@ -466,6 +498,7 @@ function App() {
       setWaStatus(data);
       if (data.status === 'READY') {
         setQrModalDismissed(false);
+        setQrModalManualOpen(false);
       } else {
         setIsLeadExtractorOpen(false);
       }
@@ -497,6 +530,9 @@ function App() {
       setActiveDelay(null);
       const targetKey = getLooseTargetId(data.number);
       if (data.status === 'success') {
+        if (targetKey) {
+          setLiveSentKeys((prev) => (prev.includes(targetKey) ? prev : [...prev, targetKey]));
+        }
         appendLog(`✓ Entregado a ${formatRecipientLabel(data.number)}${data.latencyMs ? ` · ${data.latencyMs}ms` : ''}`, 'success');
       } else if (data.status === 'skipped') {
         appendLog(`↷ Omitido ${formatRecipientLabel(data.number)}: ${data.error || 'Excluido'}`, 'warn');
@@ -807,9 +843,18 @@ function App() {
       notify('Mensaje vacío', 'Redacta el contenido del mensaje o adjunta multimedia antes de iniciar.', 'warn');
       return;
     }
+    if (pendingToSendCount === 0) {
+      notify(
+        'Campaña ya completada',
+        'Todos los contactos de esta lista ya fueron enviados. Usa "Reiniciar progreso" si deseas volver a enviarles.',
+        'info'
+      );
+      return;
+    }
     if (waStatus.status !== 'READY') {
       setQrModalDismissed(false);
-      notify('Vincula tu WhatsApp', 'Escanea el código QR para comenzar el envío.', 'warn');
+      setQrModalManualOpen(true);
+      notify('Vincula tu WhatsApp', 'Escanea el código QR o reintenta la conexión antes de comenzar el envío.', 'warn');
       return;
     }
 
@@ -844,6 +889,20 @@ function App() {
     window.electronAPI.stopBulkSend();
     notify('Deteniendo campaña...', 'Cancelando esperas y solicitudes activas de forma segura.', 'info');
   };
+
+  const handleResetSentProgress = useCallback(async () => {
+    if (!window.electronAPI) return;
+    const summary = await window.electronAPI.clearQueue();
+    setQueueSummary(summary);
+    setLiveSentKeys([]);
+    notify('Progreso reiniciado', 'Se habilitó toda la lista de contactos para un nuevo envío.', 'info');
+  }, [notify]);
+
+  const handleReconnectWhatsApp = useCallback(async () => {
+    if (!window.electronAPI) return;
+    await window.electronAPI.reconnectWhatsApp();
+    notify('Reconectando WhatsApp', 'Intentando restaurar la sesión actual...', 'info');
+  }, [notify]);
 
   const handleGenerateCompanionCode = async () => {
     if (!window.electronAPI) return;
@@ -919,6 +978,7 @@ function App() {
       if (window.electronAPI) {
         const summary = await window.electronAPI.clearQueue();
         setQueueSummary(summary);
+        setLiveSentKeys([]);
       }
       notify('Cola vaciada', 'Se eliminó la cola persistente y su caché multimedia.', 'info');
     } else if (actionType === 'clear-logs') {
@@ -986,7 +1046,10 @@ function App() {
         queuedPendingCount={queueSummary.pending}
         isSending={bulkProgress.isSending}
         isRemotePaired={Boolean(companionStatus.pairedPhoneUid)}
-        onOpenQrModal={() => setQrModalDismissed(false)}
+        onOpenQrModal={() => {
+          setQrModalDismissed(false);
+          setQrModalManualOpen(true);
+        }}
         onLogoutWhatsApp={() =>
           setConfirmState({
             type: 'logout-wa',
@@ -1006,8 +1069,12 @@ function App() {
           isSending={bulkProgress.isSending}
           isPaused={bulkProgress.isPaused}
           contactsCount={contacts.length}
+          pendingCount={pendingToSendCount}
+          alreadySentCount={alreadySentCount}
           queuedCount={bulkProgress.queued}
-          canStartCampaign={contacts.length > 0 && (messageText.trim().length > 0 || Boolean(mediaPath || mediaPreview))}
+          canStartCampaign={
+            pendingToSendCount > 0 && (messageText.trim().length > 0 || Boolean(mediaPath || mediaPreview))
+          }
           onToggleTheme={() => setIsDark((d) => !d)}
           onStartSend={handleStartSend}
           onPauseSend={handlePauseSend}
@@ -1192,6 +1259,8 @@ function App() {
                 isWhatsAppReady={waStatus.status === 'READY'}
                 onOpenLeadExtractor={() => setIsLeadExtractorOpen(true)}
                 onNotify={notify}
+                sentPhones={sentPhonesSet}
+                onResetSentProgress={() => void handleResetSentProgress()}
                 isDark={isDark}
               />
             )}
@@ -1271,9 +1340,17 @@ function App() {
       </div>
 
       <QrAuthModal
-        open={!qrModalDismissed && waStatus.status !== 'READY'}
+        open={
+          !qrModalDismissed &&
+          waStatus.status !== 'READY' &&
+          (Boolean(waStatus.qr) || Boolean(waStatus.needsManualReset) || qrModalManualOpen)
+        }
         waStatus={waStatus}
-        onClose={() => setQrModalDismissed(true)}
+        onClose={() => {
+          setQrModalDismissed(true);
+          setQrModalManualOpen(false);
+        }}
+        onReconnect={() => void handleReconnectWhatsApp()}
         onResetSession={() => void handleForceResetSession()}
         isResetting={isResettingSession}
         isSending={bulkProgress.isSending}

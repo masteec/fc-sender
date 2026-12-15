@@ -1,11 +1,47 @@
 import fs from 'fs/promises';
 import path from 'path';
+import { getLooseTargetId } from '../../shared/phoneUtils';
 
 export class CSVLogger {
   private filePath: string;
 
   constructor(outputDir: string) {
-    this.filePath = path.join(outputDir, `send_audit_${new Date().toISOString().slice(0, 10)}.csv`);
+    this.filePath = CSVLogger.getTodayFilePath(outputDir);
+  }
+
+  static getTodayFilePath(outputDir: string): string {
+    return path.join(outputDir, `send_audit_${new Date().toISOString().slice(0, 10)}.csv`);
+  }
+
+  static async readTodaySentContacts(outputDir: string, sinceIso?: string): Promise<string[]> {
+    const filePath = CSVLogger.getTodayFilePath(outputDir);
+    try {
+      const content = await fs.readFile(filePath, 'utf-8');
+      const lines = content.split(/\r?\n/);
+      const sent = new Set<string>();
+      for (let i = 1; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        const c1 = line.indexOf(',');
+        if (c1 < 0) continue;
+        const c2 = line.indexOf(',', c1 + 1);
+        if (c2 < 0) continue;
+        const c3 = line.indexOf(',', c2 + 1);
+        if (c3 < 0) continue;
+
+        const ts = line.slice(0, c1).trim();
+        const contact = line.slice(c1 + 1, c2).trim();
+        const status = line.slice(c2 + 1, c3).trim();
+        if (status !== 'SENT' || !contact) continue;
+        if (sinceIso && ts && ts <= sinceIso) continue;
+
+        const key = getLooseTargetId(contact);
+        if (key) sent.add(key);
+      }
+      return Array.from(sent);
+    } catch {
+      return [];
+    }
   }
 
   async init(): Promise<void> {

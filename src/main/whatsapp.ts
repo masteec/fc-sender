@@ -8,6 +8,7 @@ import { BulkSenderService, type SendTask, type BulkSenderConfig } from './bulkS
 import { BlacklistManager } from './services/blacklistManager';
 import { CampaignDraftStore, type CampaignDraftPatch } from './services/campaignDraftStore';
 import { CompanionBridgeService } from './services/companionBridgeService';
+import { CSVLogger } from './services/csvLogger';
 import { ImageVariantProcessor } from './services/imageProcessor';
 import { CampaignQueueStore } from './services/queueStore';
 import { SettingsManager, type AppSettings } from './services/settingsManager';
@@ -312,6 +313,7 @@ export class WhatsAppService {
 
     const handlers = [
       'whatsapp-logout',
+      'whatsapp-reconnect',
       'whatsapp-check-number',
       'whatsapp-check-batch',
       'save-settings-invoke',
@@ -348,6 +350,11 @@ export class WhatsAppService {
         return { ok: false, message: 'Detén la campaña antes de cerrar sesión.' };
       }
       await this.evolution.logout();
+      return { ok: true };
+    });
+
+    ipcMain.handle('whatsapp-reconnect', () => {
+      this.evolution.reconnectIfNeeded();
       return { ok: true };
     });
 
@@ -528,7 +535,8 @@ export class WhatsAppService {
 
     ipcMain.handle('queue-get-summary', async () => {
       await this.queueStore.init();
-      return this.queueStore.getSummary();
+      const auditSent = await CSVLogger.readTodaySentContacts(this.storageDir, this.queueStore.getClearedAt());
+      return this.queueStore.getSummary(auditSent);
     });
 
     ipcMain.handle('queue-clear', async () => {
@@ -671,6 +679,7 @@ export class WhatsAppService {
   }
 
   public async handleSystemResume() {
+    this.evolution.reconnectIfNeeded();
     await this.companionBridge.handleSystemResume();
   }
 

@@ -29,6 +29,7 @@ import {
   detectAndFormatPhone,
   formatRecipientLabel,
   getCountryByDial,
+  getLooseTargetId,
   isLidRecipient,
   type CountryCodeOption
 } from '../../shared/phoneUtils';
@@ -87,6 +88,8 @@ interface CampaignViewProps {
   isWhatsAppReady: boolean;
   onOpenLeadExtractor: () => void;
   onNotify: (title: string, message?: string, type?: 'success' | 'error' | 'info' | 'warn') => void;
+  sentPhones: Set<string>;
+  onResetSentProgress: () => void;
   isDark: boolean;
 }
 
@@ -228,6 +231,8 @@ export function CampaignView({
   isWhatsAppReady,
   onOpenLeadExtractor,
   onNotify,
+  sentPhones,
+  onResetSentProgress,
   isDark
 }: CampaignViewProps) {
   const [manualInput, setManualInput] = useState('');
@@ -590,6 +595,18 @@ export function CampaignView({
     () => contacts.filter((c) => c.validation === 'invalid' || c.validation === 'blacklisted').length,
     [contacts]
   );
+
+  const { alreadySentCount, pendingCount } = useMemo(() => {
+    let sentCount = 0;
+    for (const c of contacts) {
+      const key = getLooseTargetId(c.phone);
+      if (key && sentPhones.has(key)) sentCount++;
+    }
+    return {
+      alreadySentCount: sentCount,
+      pendingCount: Math.max(0, contacts.length - sentCount)
+    };
+  }, [contacts, sentPhones]);
   const validContactsCount = useMemo(
     () => contacts.filter((c) => c.validation === 'valid').length,
     [contacts]
@@ -612,7 +629,8 @@ export function CampaignView({
       : 0;
 
   const estimatedTotalSec = useMemo(() => {
-    if (contacts.length === 0) return 0;
+    const targetCount = pendingCount;
+    if (targetCount === 0) return 0;
     const avgDelaySec = (minDelay + maxDelay) / 2;
     const maxPerMin = settings.safety.maxPerMinute || 3;
     const cadenceSec = maxPerMin > 0 ? Math.max(avgDelaySec, 60 / maxPerMin) : avgDelaySec;
@@ -620,13 +638,13 @@ export function CampaignView({
     const mediaSec = hasMedia ? 5.5 : 0;
     const checkSec = settings.safety.checkRegisteredBeforeSend ? 0.35 : 0;
     const reviewSec = 37.5 / 11;
-    let total = contacts.length * (cadenceSec + typingSec + mediaSec + checkSec + reviewSec);
-    if (settings.safety.batchSize > 0 && contacts.length > settings.safety.batchSize) {
-      const breaks = Math.floor((contacts.length - 1) / settings.safety.batchSize);
+    let total = targetCount * (cadenceSec + typingSec + mediaSec + checkSec + reviewSec);
+    if (settings.safety.batchSize > 0 && targetCount > settings.safety.batchSize) {
+      const breaks = Math.floor((targetCount - 1) / settings.safety.batchSize);
       total += breaks * settings.safety.restMinutes * 60;
     }
     return Math.round(total);
-  }, [contacts.length, minDelay, maxDelay, messageText.length, hasMedia, settings.safety]);
+  }, [pendingCount, minDelay, maxDelay, messageText.length, hasMedia, settings.safety]);
 
   const liveStepRemainingSec = activeDelay
     ? Math.max(0, Math.ceil(((activeDelay.startedAtMs || nowMs) + activeDelay.delay - nowMs) / 1000))
@@ -738,6 +756,37 @@ export function CampaignView({
           </div>
         </div>
 
+        {/* Banner de progreso previo si hay contactos ya enviados en la sesión/día */}
+        {alreadySentCount > 0 && (
+          <div
+            className={`rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${
+              isDark
+                ? 'bg-fc-500/10 border-fc-500/30 text-fc-200'
+                : 'bg-fc-50 border-fc-200 text-fc-900'
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <CheckCircle2 className="w-4 h-4 text-fc-500 shrink-0" />
+              <span>
+                <strong>{alreadySentCount}</strong> de <strong>{contacts.length}</strong> ya enviados (se omitirán
+                automáticamente al iniciar) · <strong>{pendingCount}</strong> pendiente{pendingCount === 1 ? '' : 's'}
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={isSending}
+              onClick={onResetSentProgress}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors disabled:opacity-40 shrink-0 ${
+                isDark
+                  ? 'border-fc-500/40 bg-fc-500/15 text-fc-200 hover:bg-fc-500/25'
+                  : 'border-fc-300 bg-white text-fc-800 hover:bg-fc-100'
+              }`}
+            >
+              Reiniciar progreso
+            </button>
+          </div>
+        )}
+
         {/* Two Equal Horizontal Halves: Left Manual Pills + Right CSV/Excel Dropzone */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 items-stretch">
           <div className="flex flex-col gap-2 min-w-0">
@@ -766,7 +815,8 @@ export function CampaignView({
             >
               {filteredContacts.slice(0, 150).map((c) => {
                 const isLid = isLidRecipient(c.phone);
-                const isInvalid = c.validation === 'invalid' || c.validation === 'blacklisted';
+                const isAlreadySent = sentPhones.has(getLooseTargetId(c.phone));
+                const isInvalid = !isAlreadySent && (c.validation === 'invalid' || c.validation === 'blacklisted');
                 const isDup = highlightedDuplicates.includes(c.phone);
                 const isChecking = c.validation === 'checking';
                 const country = getCountryByDial(c.countryDial || '');
@@ -777,6 +827,10 @@ export function CampaignView({
                     className={`relative inline-flex items-center gap-1 pl-1 pr-2 py-1 rounded-lg border text-[11px] font-semibold transition-all ${
                       isDup
                         ? 'bg-amber-100 border-amber-400 text-amber-900 scale-105'
+                        : isAlreadySent
+                        ? isDark
+                          ? 'bg-fc-500/15 border-fc-500/50 text-fc-200'
+                          : 'bg-fc-50 border-fc-300 text-fc-800'
                         : isInvalid
                         ? isDark
                           ? 'bg-rose-950/60 border-rose-500/70 text-rose-200'
@@ -829,8 +883,19 @@ export function CampaignView({
                       {isLid ? formatRecipientLabel(c.phone, c.name) : c.phone}
                     </span>
 
-                    {c.validation === 'valid' && (
-                      <CheckCircle2 className="w-3 h-3 text-fc-500 shrink-0" aria-label="Activo en WhatsApp" />
+                    {isAlreadySent ? (
+                      <span
+                        title="Ya enviado previamente (se omitirá al continuar)"
+                        className={`inline-flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded-md shrink-0 ${
+                          isDark ? 'bg-fc-500/20 text-fc-300' : 'bg-fc-100 text-fc-700'
+                        }`}
+                      >
+                        <CheckCircle2 className="w-3 h-3" /> Enviado
+                      </span>
+                    ) : (
+                      c.validation === 'valid' && (
+                        <CheckCircle2 className="w-3 h-3 text-fc-500 shrink-0" aria-label="Activo en WhatsApp" />
+                      )
                     )}
 
                     {isChecking && <Loader2 className="w-3 h-3 animate-spin text-slate-400" />}

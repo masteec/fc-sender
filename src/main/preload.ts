@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onWhatsAppStatus: (cb: Listener<unknown>) => subscribe('whatsapp-status', cb),
   getWhatsAppStatus: () => ipcRenderer.send('get-whatsapp-status'),
   logoutWhatsApp: () => ipcRenderer.invoke('whatsapp-logout'),
+  reconnectWhatsApp: () => ipcRenderer.invoke('whatsapp-reconnect'),
   checkWhatsAppNumber: (phone: string) => ipcRenderer.invoke('whatsapp-check-number', phone),
   checkWhatsAppBatch: (phones: string[]) => ipcRenderer.invoke('whatsapp-check-batch', phones),
 

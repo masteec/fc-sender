@@ -1,5 +1,6 @@
 import fs from 'fs/promises';
 import path from 'path';
+import { getLooseTargetId } from '../../shared/phoneUtils';
 
 export type ContactStatus = 'pending' | 'sent' | 'failed' | 'skipped';
 
@@ -26,18 +27,26 @@ export interface QueueSummary {
   failed: number;
   skipped: number;
   records: ContactRecord[];
+  sentPhones?: string[];
+}
+
+interface QueueMeta {
+  clearedAt?: string;
 }
 
 export class CampaignQueueStore {
   private filePath: string;
+  private metaFilePath: string;
   private mediaFilePath: string;
   private mediaMetaPath: string;
   private memoryCache: Map<string, ContactRecord> = new Map();
+  private clearedAt: string | undefined;
   private isLoaded = false;
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(storageDir: string, dbName = 'campaign_queue.json') {
     this.filePath = path.join(storageDir, dbName);
+    this.metaFilePath = path.join(storageDir, 'queue_meta.json');
     this.mediaFilePath = path.join(storageDir, 'campaign_media.bin');
     this.mediaMetaPath = path.join(storageDir, 'campaign_media.meta.json');
   }
@@ -58,7 +67,31 @@ export class CampaignQueueStore {
       this.memoryCache.clear();
       await this.save();
     }
+
+    try {
+      const metaRaw = await fs.readFile(this.metaFilePath, 'utf-8');
+      const meta = JSON.parse(metaRaw) as QueueMeta;
+      this.clearedAt = typeof meta?.clearedAt === 'string' ? meta.clearedAt : undefined;
+    } catch {
+      this.clearedAt = undefined;
+    }
+
     this.isLoaded = true;
+  }
+
+  getClearedAt(): string | undefined {
+    return this.clearedAt;
+  }
+
+  getSentTargetIds(): Set<string> {
+    const sent = new Set<string>();
+    for (const rec of this.memoryCache.values()) {
+      if (rec.status === 'sent') {
+        const key = getLooseTargetId(rec.phone);
+        if (key) sent.add(key);
+      }
+    }
+    return sent;
   }
 
   async saveCampaignMedia(media: SavedCampaignMedia | null): Promise<void> {
@@ -97,15 +130,51 @@ export class CampaignQueueStore {
 
   async seedContacts(
     contacts: { phone: string; name?: string; text?: string; hasMedia?: boolean }[],
-    forceReset = true
+    forceReset = true,
+    extraSentKeys?: Set<string>
   ): Promise<void> {
     if (!this.isLoaded) await this.init();
+
     if (forceReset) {
       this.memoryCache.clear();
+      for (const c of contacts) {
+        this.memoryCache.set(c.phone, {
+          phone: c.phone,
+          name: c.name,
+          text: c.text,
+          hasMedia: c.hasMedia,
+          status: 'pending'
+        });
+      }
+      await this.save();
+      return;
     }
 
+    const existingSent = new Map<string, ContactRecord>();
+    for (const rec of this.memoryCache.values()) {
+      if (rec.status === 'sent') {
+        const key = getLooseTargetId(rec.phone);
+        if (key && !existingSent.has(key)) {
+          existingSent.set(key, rec);
+        }
+      }
+    }
+
+    this.memoryCache.clear();
     for (const c of contacts) {
-      if (forceReset || !this.memoryCache.has(c.phone)) {
+      const key = getLooseTargetId(c.phone);
+      const prevSent = key ? existingSent.get(key) : undefined;
+      const isAuditSent = Boolean(key && extraSentKeys?.has(key));
+      if (prevSent || isAuditSent) {
+        this.memoryCache.set(c.phone, {
+          phone: c.phone,
+          name: c.name,
+          text: c.text,
+          hasMedia: c.hasMedia,
+          status: 'sent',
+          sentAt: prevSent?.sentAt || new Date().toISOString()
+        });
+      } else {
         this.memoryCache.set(c.phone, {
           phone: c.phone,
           name: c.name,
@@ -126,19 +195,34 @@ export class CampaignQueueStore {
     return Array.from(this.memoryCache.values());
   }
 
-  getSummary(): QueueSummary {
+  getSummary(extraSentKeys?: Iterable<string>): QueueSummary {
     const records = this.getAllRecords();
     let pending = 0;
     let sent = 0;
     let failed = 0;
     let skipped = 0;
+    const sentSet = this.getSentTargetIds();
+    if (extraSentKeys) {
+      for (const raw of extraSentKeys) {
+        const key = getLooseTargetId(raw);
+        if (key) sentSet.add(key);
+      }
+    }
     for (const r of records) {
       if (r.status === 'sent') sent++;
       else if (r.status === 'failed') failed++;
       else if (r.status === 'skipped') skipped++;
       else pending++;
     }
-    return { total: records.length, pending, sent, failed, skipped, records };
+    return {
+      total: records.length,
+      pending,
+      sent,
+      failed,
+      skipped,
+      records,
+      sentPhones: Array.from(sentSet)
+    };
   }
 
   async updateStatus(phone: string, status: ContactStatus, error?: string): Promise<void> {
@@ -170,8 +254,21 @@ export class CampaignQueueStore {
   async clear(): Promise<void> {
     if (!this.isLoaded) await this.init();
     this.memoryCache.clear();
+    this.clearedAt = new Date().toISOString();
     await this.saveCampaignMedia(null);
+    await this.saveMeta();
     await this.save();
+  }
+
+  private saveMeta(): Promise<void> {
+    const tmpPath = `${this.metaFilePath}.tmp`;
+    const payload: QueueMeta = { clearedAt: this.clearedAt };
+    this.writeQueue = this.writeQueue.then(async () => {
+      await fs.mkdir(path.dirname(this.metaFilePath), { recursive: true });
+      await fs.writeFile(tmpPath, JSON.stringify(payload, null, 2), 'utf-8');
+      await fs.rename(tmpPath, this.metaFilePath);
+    });
+    return this.writeQueue;
   }
 
   private save(): Promise<void> {
